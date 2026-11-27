@@ -16,24 +16,6 @@ interface RoomPageProps {
   onLeave: () => void;
 }
 
-/**
- * Persistent audio sink for remote participants' voice call tracks.
- * Mounted at the room level so minimizing or hiding FloatingCameras never interrupts voice audio.
- * Intentionally excludes any speaker/remote-audio mute controls.
- */
-const RemoteVoiceAudioSink: React.FC<{ stream: MediaStream }> = ({ stream }) => {
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-
-  useEffect(() => {
-    const el = audioRef.current;
-    if (!el) return;
-    el.srcObject = stream;
-    el.play().catch(() => {});
-  }, [stream]);
-
-  return <audio ref={audioRef} autoPlay playsInline className="hidden" />;
-};
-
 export const RoomPage: React.FC<RoomPageProps> = ({
   roomId,
   displayName,
@@ -68,6 +50,7 @@ export const RoomPage: React.FC<RoomPageProps> = ({
     localCinemaStream,
     remoteCamStreams,
     remoteCinemaStream,
+    streamRevision,
     toggleMic,
     toggleCam,
     setQuality,
@@ -227,11 +210,6 @@ export const RoomPage: React.FC<RoomPageProps> = ({
         className="hidden"
       />
 
-      {/* Persistent Remote Voice Audio Sinks */}
-      {Object.entries(remoteCamStreams).map(([peerId, stream]) => (
-        <RemoteVoiceAudioSink key={peerId} stream={stream} />
-      ))}
-
       {/* Top Matte Room Header */}
       <header className="z-30 w-full px-1 sm:px-2 py-0.5 flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-3 sm:gap-4 min-w-0">
@@ -334,6 +312,7 @@ export const RoomPage: React.FC<RoomPageProps> = ({
             localFileName={localFileName}
             localCinemaStream={localCinemaStream}
             remoteCinemaStream={remoteCinemaStream}
+            streamRevision={streamRevision}
             showSourceInput={showSourceInput}
             onCloseSourceInput={() => setShowSourceInput(false)}
             onSetMediaSource={setMediaSource}
@@ -350,6 +329,7 @@ export const RoomPage: React.FC<RoomPageProps> = ({
             socketId={socketId}
             localCamStream={localCamStream}
             remoteCamStreams={remoteCamStreams}
+            streamRevision={streamRevision}
           />
         </main>
 

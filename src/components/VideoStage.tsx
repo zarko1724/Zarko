@@ -25,6 +25,7 @@ interface VideoStageProps {
   localFileName: string | null;
   localCinemaStream: MediaStream | null;
   remoteCinemaStream: MediaStream | null;
+  streamRevision: number;
   showSourceInput: boolean;
   onCloseSourceInput: () => void;
   onSetMediaSource: (source: MediaSource) => void;
@@ -124,6 +125,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   localFileName,
   localCinemaStream,
   remoteCinemaStream,
+  streamRevision,
   showSourceInput,
   onCloseSourceInput,
   onSetMediaSource,
@@ -342,7 +344,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     }
   }, [isLocalFileHostPlayer, localFileUrl, localFileName, onLocalFileStreamReady]);
 
-  // WebRTC Cinema Stream binding
+  // WebRTC Cinema Stream binding (remote screen share / streamed file kept unmuted with autoPlay + playsInline)
   useEffect(() => {
     const el = webrtcVideoRef.current;
     if (!el || !isWebRtcViewer) return;
@@ -353,12 +355,41 @@ export const VideoStage: React.FC<VideoStageProps> = ({
       return;
     }
 
-    el.srcObject = streamToPlay;
     el.muted = isLocalPresenter;
-    el.play().catch(() => {
-      setAutoplayBlocked(true);
-    });
-  }, [isWebRtcViewer, isLocalPresenter, localCinemaStream, remoteCinemaStream]);
+    if (el.srcObject !== streamToPlay) {
+      el.srcObject = streamToPlay;
+    }
+
+    const tryPlay = () => {
+      el.play().catch((err) => {
+        console.error('[Zarko Studio Remote Screen Play Error]', err);
+        setAutoplayBlocked(true);
+      });
+    };
+
+    tryPlay();
+
+    const handleAddTrack = () => {
+      tryPlay();
+    };
+    streamToPlay.addEventListener('addtrack', handleAddTrack);
+
+    let audioCheckTimer: ReturnType<typeof setTimeout> | undefined;
+    if (!isLocalPresenter) {
+      audioCheckTimer = setTimeout(() => {
+        if (streamToPlay.getAudioTracks().length === 0) {
+          console.error(
+            '[Zarko Studio Screen Audio Error] Remote screen/file stream arrived with no audio track.'
+          );
+        }
+      }, 2500);
+    }
+
+    return () => {
+      streamToPlay.removeEventListener('addtrack', handleAddTrack);
+      if (audioCheckTimer) clearTimeout(audioCheckTimer);
+    };
+  }, [isWebRtcViewer, isLocalPresenter, localCinemaStream, remoteCinemaStream, streamRevision]);
 
   // Automatic drift correction & sync
   useEffect(() => {

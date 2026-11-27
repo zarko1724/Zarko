@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Eye, EyeOff, GripHorizontal, Mic, Minimize2, Maximize2, Video } from 'lucide-react';
+import { Eye, EyeOff, GripHorizontal, Mic, Minimize2, Maximize2, Video, Volume2 } from 'lucide-react';
 import type { Participant } from '../../shared/types';
 
 interface FloatingCamerasProps {
@@ -7,42 +7,93 @@ interface FloatingCamerasProps {
   socketId: string | null;
   localCamStream: MediaStream | null;
   remoteCamStreams: Record<string, MediaStream>;
+  streamRevision: number;
 }
 
 interface CameraTileProps {
   participant: Participant;
   isMe: boolean;
   stream: MediaStream | null;
+  streamRevision: number;
+  onAudioAutoplayBlocked: () => void;
 }
 
-const CameraTile: React.FC<CameraTileProps> = ({ participant, isMe, stream }) => {
+const CameraTile: React.FC<CameraTileProps> = ({
+  participant,
+  isMe,
+  stream,
+  streamRevision,
+  onAudioAutoplayBlocked,
+}) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const hasVideo = participant.camOn && Boolean(stream?.getVideoTracks().some((t) => t.readyState === 'live'));
+  const hasVideo =
+    participant.camOn &&
+    Boolean(stream?.getVideoTracks().some((t) => t.readyState === 'live'));
 
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
-    if (stream && hasVideo) {
-      el.srcObject = stream;
-      el.play().catch(() => {});
-    } else {
+
+    if (!stream) {
       el.srcObject = null;
+      return;
     }
-  }, [stream, hasVideo]);
+
+    el.muted = isMe;
+    if (el.srcObject !== stream) {
+      el.srcObject = stream;
+    }
+
+    const tryPlay = () => {
+      el.play().catch((err) => {
+        console.error(`[Zarko Studio Remote Video/Audio Play Error] (${participant.name})`, err);
+        if (!isMe) {
+          onAudioAutoplayBlocked();
+        }
+      });
+    };
+
+    tryPlay();
+
+    const handleAddTrack = () => {
+      tryPlay();
+    };
+    stream.addEventListener('addtrack', handleAddTrack);
+    return () => {
+      stream.removeEventListener('addtrack', handleAddTrack);
+    };
+  }, [stream, streamRevision, isMe, participant.name, onAudioAutoplayBlocked]);
+
+  // Log error if remote participant has micOn but no remote audio track arrived
+  useEffect(() => {
+    if (isMe || !participant.micOn || !stream) return;
+    const timer = setTimeout(() => {
+      const audioTracks = stream.getAudioTracks();
+      if (audioTracks.length === 0) {
+        console.error(
+          `[Zarko Studio Audio Error] No remote audio track arrived for participant "${participant.name}" (${participant.id}).`
+        );
+      }
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [isMe, participant.id, participant.name, participant.micOn, stream, streamRevision]);
 
   const initial = participant.name.trim().charAt(0).toUpperCase() || '?';
 
   return (
     <div className="relative w-32 sm:w-40 aspect-video rounded-2xl overflow-hidden bg-[#0D0D0D] border border-[#CBCFCD]/15 shadow-lg shrink-0">
-      {hasVideo ? (
-        <video
-          ref={videoRef}
-          autoPlay
-          playsInline
-          muted
-          className={`w-full h-full object-cover ${isMe ? '-scale-x-100' : ''}`}
-        />
-      ) : (
+      {/* Keep remote <video> always mounted with autoPlay, playsInline, and muted={isMe} so mic audio plays even when cam is off */}
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        muted={isMe}
+        className={`w-full h-full object-cover ${isMe ? '-scale-x-100' : ''} ${
+          hasVideo ? 'opacity-100' : 'opacity-0 pointer-events-none absolute inset-0'
+        }`}
+      />
+
+      {!hasVideo && (
         <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 bg-[#2A2D2C]/70">
           <div className="w-8 h-8 rounded-full bg-[#0D0D0D] border border-[#CBCFCD]/20 flex items-center justify-center text-xs font-medium text-[#CBCFCD]">
             {initial}
@@ -81,9 +132,12 @@ export const FloatingCameras: React.FC<FloatingCamerasProps> = ({
   socketId,
   localCamStream,
   remoteCamStreams,
+  streamRevision,
 }) => {
   const [hidden, setHidden] = useState(false);
   const [minimized, setMinimized] = useState(false);
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const [offset, setOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const dragStateRef = useRef<{
     dragging: boolean;
@@ -92,6 +146,16 @@ export const FloatingCameras: React.FC<FloatingCamerasProps> = ({
     origX: number;
     origY: number;
   }>({ dragging: false, startX: 0, startY: 0, origX: 0, origY: 0 });
+
+  const handleResumeCallAudio = () => {
+    setAudioBlocked(false);
+    const videos = containerRef.current?.querySelectorAll('video');
+    videos?.forEach((v) => {
+      v.play().catch((err) => {
+        console.error('[Zarko Studio Manual Audio Play Error]', err);
+      });
+    });
+  };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
@@ -125,68 +189,88 @@ export const FloatingCameras: React.FC<FloatingCamerasProps> = ({
 
   if (participants.length === 0) return null;
 
-  if (hidden) {
-    return (
-      <button
-        type="button"
-        onClick={() => setHidden(false)}
-        className="absolute top-3 right-3 z-30 inline-flex items-center gap-2 px-4 py-2 rounded-full glossy-surface border border-[#CBCFCD]/20 text-xs font-medium text-[#CBCFCD] transition-transform hover:scale-[1.02]"
-      >
-        <span className="w-1.5 h-1.5 rounded-full coral-glow-dot" aria-hidden="true" />
-        <Eye className="w-3.5 h-3.5" />
-        <span>Show Cameras ({participants.length})</span>
-      </button>
-    );
-  }
-
   return (
-    <div
-      style={{ transform: `translate3d(${offset.x}px, ${offset.y}px, 0)` }}
-      className="absolute top-3 right-3 z-30 max-w-[calc(100vw-28px)] rounded-2xl glossy-surface border border-[#CBCFCD]/20 overflow-hidden"
-    >
-      {/* Drag Handle & Minimize/Hide Controls */}
-      <div
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
-        className="flex items-center justify-between gap-4 px-3.5 py-2 border-b border-[#CBCFCD]/15 cursor-grab active:cursor-grabbing touch-none"
-      >
-        <div className="flex items-center gap-2 text-[11px] text-[#CBCFCD]/85">
-          <GripHorizontal className="w-3.5 h-3.5 text-[#CBCFCD]/60" />
-          <span className="w-1.5 h-1.5 rounded-full coral-glow-dot" aria-hidden="true" />
-          <span className="font-medium tracking-wide">Call · {participants.length}</span>
-        </div>
-        <div
-          className="flex items-center gap-1"
-          onPointerDown={(e) => e.stopPropagation()}
+    <div ref={containerRef}>
+      {hidden && (
+        <button
+          type="button"
+          onClick={() => setHidden(false)}
+          className="absolute top-3 right-3 z-30 inline-flex items-center gap-2 px-4 py-2 rounded-full glossy-surface border border-[#CBCFCD]/20 text-xs font-medium text-[#CBCFCD] transition-transform hover:scale-[1.02]"
         >
-          <button
-            type="button"
-            onClick={() => setMinimized((m) => !m)}
-            aria-label={minimized ? 'Expand camera tiles' : 'Minimize camera tiles'}
-            className="p-1 rounded-full hover:bg-[#CBCFCD]/15 text-[#CBCFCD]/80 hover:text-[#CBCFCD] transition-colors"
-          >
-            {minimized ? (
-              <Maximize2 className="w-3.5 h-3.5" />
-            ) : (
-              <Minimize2 className="w-3.5 h-3.5" />
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={() => setHidden(true)}
-            aria-label="Hide camera tiles"
-            className="p-1 rounded-full hover:bg-[#CBCFCD]/15 text-[#CBCFCD]/80 hover:text-[#CBCFCD] transition-colors"
-          >
-            <EyeOff className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      </div>
+          <span className="w-1.5 h-1.5 rounded-full coral-glow-dot" aria-hidden="true" />
+          <Eye className="w-3.5 h-3.5" />
+          <span>Show Cameras ({participants.length})</span>
+        </button>
+      )}
 
-      {/* Camera Tiles Grid */}
-      {!minimized && (
-        <div className="p-2.5 flex flex-wrap gap-2 max-w-[356px] max-h-[260px] overflow-y-auto">
+      {/* Keep container mounted even when hidden/minimized so remote <video> elements continue playing audio */}
+      <div
+        style={{ transform: `translate3d(${offset.x}px, ${offset.y}px, 0)` }}
+        className={`absolute top-3 right-3 z-30 max-w-[calc(100vw-28px)] rounded-2xl glossy-surface border border-[#CBCFCD]/20 overflow-hidden ${
+          hidden ? 'w-0 h-0 opacity-0 pointer-events-none border-0' : ''
+        }`}
+      >
+        {/* Drag Handle & Minimize/Hide Controls */}
+        <div
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          className="flex items-center justify-between gap-4 px-3.5 py-2 border-b border-[#CBCFCD]/15 cursor-grab active:cursor-grabbing touch-none"
+        >
+          <div className="flex items-center gap-2 text-[11px] text-[#CBCFCD]/85">
+            <GripHorizontal className="w-3.5 h-3.5 text-[#CBCFCD]/60" />
+            <span className="w-1.5 h-1.5 rounded-full coral-glow-dot" aria-hidden="true" />
+            <span className="font-medium tracking-wide">Call · {participants.length}</span>
+          </div>
+          <div
+            className="flex items-center gap-1"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => setMinimized((m) => !m)}
+              aria-label={minimized ? 'Expand camera tiles' : 'Minimize camera tiles'}
+              className="p-1 rounded-full hover:bg-[#CBCFCD]/15 text-[#CBCFCD]/80 hover:text-[#CBCFCD] transition-colors"
+            >
+              {minimized ? (
+                <Maximize2 className="w-3.5 h-3.5" />
+              ) : (
+                <Minimize2 className="w-3.5 h-3.5" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setHidden(true)}
+              aria-label="Hide camera tiles"
+              className="p-1 rounded-full hover:bg-[#CBCFCD]/15 text-[#CBCFCD]/80 hover:text-[#CBCFCD] transition-colors"
+            >
+              <EyeOff className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {audioBlocked && !minimized && !hidden && (
+          <div className="px-3 py-2 border-b border-[#CBCFCD]/15 bg-[#0D0D0D]/80 flex items-center justify-center">
+            <button
+              type="button"
+              onClick={handleResumeCallAudio}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#2A2D2C] border border-[#CBCFCD]/25 text-[11px] font-medium text-[#CBCFCD]"
+            >
+              <Volume2 className="w-3.5 h-3.5 text-[#F2644E]" />
+              <span>Tap to enable call audio</span>
+            </button>
+          </div>
+        )}
+
+        {/* Camera Tiles Grid — kept in DOM when minimized so remote audio stays live */}
+        <div
+          className={
+            minimized
+              ? 'w-0 h-0 opacity-0 pointer-events-none overflow-hidden'
+              : 'p-2.5 flex flex-wrap gap-2 max-w-[356px] max-h-[260px] overflow-y-auto'
+          }
+        >
           {participants.map((p) => {
             const isMe = p.id === socketId;
             const stream = isMe ? localCamStream : remoteCamStreams[p.id] || null;
@@ -196,11 +280,13 @@ export const FloatingCameras: React.FC<FloatingCamerasProps> = ({
                 participant={p}
                 isMe={isMe}
                 stream={stream}
+                streamRevision={streamRevision}
+                onAudioAutoplayBlocked={() => setAudioBlocked(true)}
               />
             );
           })}
         </div>
-      )}
+      </div>
     </div>
   );
 };

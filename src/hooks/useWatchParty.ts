@@ -42,6 +42,7 @@ interface PeerEntry {
   callId: string;
   isInitialCaller: boolean;
   makingOffer: boolean;
+  pendingNegotiation: boolean;
   hasCompletedInitialHandshake: boolean;
   localSeq: number;
   lastHandledOfferSeq: number;
@@ -100,6 +101,7 @@ export function useWatchParty({
   const [localCinemaStream, setLocalCinemaStream] = useState<MediaStream | null>(null);
   const [remoteCamStreams, setRemoteCamStreams] = useState<Record<string, MediaStream>>({});
   const [remoteCinemaStream, setRemoteCinemaStream] = useState<MediaStream | null>(null);
+  const [streamRevision, setStreamRevision] = useState(0);
 
   const peersRef = useRef<Map<string, PeerEntry>>(new Map());
   const localCamStreamRef = useRef<MediaStream | null>(null);
@@ -129,11 +131,13 @@ export function useWatchParty({
   const updateLocalCamStream = useCallback((stream: MediaStream | null) => {
     localCamStreamRef.current = stream;
     setLocalCamStream(stream);
+    setStreamRevision((r) => r + 1);
   }, []);
 
   const updateLocalCinemaStream = useCallback((stream: MediaStream | null) => {
     localCinemaStreamRef.current = stream;
     setLocalCinemaStream(stream);
+    setStreamRevision((r) => r + 1);
   }, []);
 
   const updateMyParticipantDoc = useCallback(
@@ -154,7 +158,8 @@ export function useWatchParty({
     [roomId, participantId]
   );
 
-  // Reclassify received MediaStreams into participant camera/voice streams vs shared cinema stream
+  // Reclassify received MediaStreams into participant camera/voice streams vs shared cinema stream.
+  // Never drop non-cinema audio/video tracks even if streamId changed before metadata synced.
   const reclassifyRemoteStreams = useCallback(
     (latestRoomState: RoomState | null) => {
       if (!latestRoomState) return;
@@ -167,38 +172,71 @@ export function useWatchParty({
         const peer = peersRef.current.get(participant.id);
         if (!peer) continue;
 
+        const camTracks: MediaStreamTrack[] = [];
+
         for (const [streamId, stream] of peer.rawStreams.entries()) {
-          if (participant.cinemaStreamId && streamId === participant.cinemaStreamId) {
-            if (participant.id === presenterId) {
-              nextCinema = stream;
+          const liveTracks = stream.getTracks().filter((t) => t.readyState === 'live');
+          if (liveTracks.length === 0) continue;
+
+          if (
+            participant.cinemaStreamId &&
+            streamId === participant.cinemaStreamId &&
+            participant.id === presenterId
+          ) {
+            nextCinema = stream;
+          } else {
+            // Treat any other live stream from this peer as part of their camera/mic feed
+            for (const track of liveTracks) {
+              if (!camTracks.some((t) => t.id === track.id)) {
+                camTracks.push(track);
+              }
             }
-          } else if (participant.camStreamId && streamId === participant.camStreamId) {
-            nextCamStreams[participant.id] = stream;
-          } else if (!participant.cinemaStreamId && stream.getTracks().length > 0) {
-            nextCamStreams[participant.id] = stream;
+          }
+        }
+
+        if (camTracks.length > 0) {
+          // If only one cam stream exists natively, reuse it; otherwise combine into one MediaStream
+          const exactCam =
+            participant.camStreamId && peer.rawStreams.get(participant.camStreamId);
+          if (
+            exactCam &&
+            camTracks.every((t) => exactCam.getTracks().some((et) => et.id === t.id))
+          ) {
+            nextCamStreams[participant.id] = exactCam;
+          } else {
+            nextCamStreams[participant.id] = new MediaStream(camTracks);
           }
         }
       }
 
       setRemoteCamStreams(nextCamStreams);
       setRemoteCinemaStream(nextCinema);
+      setStreamRevision((r) => r + 1);
     },
     [participantId]
   );
 
   const sendOfferToFirestore = useCallback(
     async (entry: PeerEntry, forceIceRestart = false) => {
-      if (entry.makingOffer || entry.pc.signalingState === 'closed') return;
+      if (entry.pc.signalingState === 'closed') return;
+      if (entry.makingOffer || (entry.pc.signalingState !== 'stable' && !forceIceRestart)) {
+        entry.pendingNegotiation = true;
+        return;
+      }
+
       const callDocRef = doc(db, 'rooms', roomId, 'calls', entry.callId);
 
       try {
         entry.makingOffer = true;
+        entry.pendingNegotiation = false;
+
         const offerDesc = await entry.pc.createOffer({
           offerToReceiveAudio: true,
           offerToReceiveVideo: true,
           iceRestart: forceIceRestart,
         });
         if (entry.pc.signalingState !== 'stable' && !forceIceRestart) {
+          entry.pendingNegotiation = true;
           return;
         }
         await entry.pc.setLocalDescription(offerDesc);
@@ -231,6 +269,7 @@ export function useWatchParty({
     [roomId, participantId]
   );
 
+  // Add ALL local audio and video tracks (mic, camera, screen share / file stream) to the peer connection
   const syncLocalTracksToPeer = useCallback((entry: PeerEntry) => {
     const camStream = localCamStreamRef.current;
     const cinemaStream = localCinemaStreamRef.current;
@@ -331,6 +370,7 @@ export function useWatchParty({
         callId,
         isInitialCaller,
         makingOffer: false,
+        pendingNegotiation: false,
         hasCompletedInitialHandshake: false,
         localSeq: 0,
         lastHandledOfferSeq: 0,
@@ -348,7 +388,6 @@ export function useWatchParty({
       const offerCandidatesRef = collection(db, 'rooms', roomId, 'calls', callId, 'offerCandidates');
       const answerCandidatesRef = collection(db, 'rooms', roomId, 'calls', callId, 'answerCandidates');
 
-      // Send local ICE candidates into offerCandidates (caller) or answerCandidates (callee)
       pc.onicecandidate = (event) => {
         if (!event.candidate) return;
         const targetCol = isInitialCaller ? offerCandidatesRef : answerCandidatesRef;
@@ -361,7 +400,6 @@ export function useWatchParty({
       };
 
       pc.onnegotiationneeded = async () => {
-        // Prevent initial glare: callee waits for initial caller's first offer before negotiating
         if (!isInitialCaller && !entry.hasCompletedInitialHandshake) {
           return;
         }
@@ -371,6 +409,12 @@ export function useWatchParty({
       pc.ontrack = (event) => {
         const stream = event.streams[0] || new MediaStream([event.track]);
         entry.rawStreams.set(stream.id, stream);
+
+        if (event.track.kind === 'audio') {
+          event.track.onunmute = () => {
+            reclassifyRemoteStreams(roomStateRef.current);
+          };
+        }
 
         event.track.onended = () => {
           const remainingLive = stream.getTracks().some((t) => t.readyState === 'live');
@@ -390,6 +434,20 @@ export function useWatchParty({
         reclassifyRemoteStreams(roomStateRef.current);
       };
 
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'connected') {
+          const receivers = pc.getReceivers();
+          const hasRemoteAudioTrack = receivers.some(
+            (r) => r.track && r.track.kind === 'audio' && r.track.readyState === 'live'
+          );
+          if (!hasRemoteAudioTrack) {
+            console.error(
+              `[Zarko Studio Audio Error] Connected to peer ${peerId}, but no live remote audio track was received.`
+            );
+          }
+        }
+      };
+
       pc.oniceconnectionstatechange = () => {
         if (pc.iceConnectionState === 'failed') {
           if (isInitialCaller || entry.hasCompletedInitialHandshake) {
@@ -398,7 +456,6 @@ export function useWatchParty({
         }
       };
 
-      // Listen for remote offers and answers on rooms/{roomId}/calls/{callId}
       const unsubCallDoc = onSnapshot(
         callDocRef,
         async (snapshot) => {
@@ -411,7 +468,6 @@ export function useWatchParty({
             offer.fromId !== participantId &&
             offer.seq > entry.lastHandledOfferSeq
           ) {
-            // Glare protection: initial caller is polite during simultaneous renegotiations
             const offerCollision = entry.makingOffer || pc.signalingState !== 'stable';
             if (offerCollision && !isInitialCaller) {
               return;
@@ -455,6 +511,10 @@ export function useWatchParty({
                   { merge: true }
                 );
               }
+
+              if (entry.pendingNegotiation) {
+                sendOfferToFirestore(entry);
+              }
             } catch (err) {
               console.error('[Zarko Studio WebRTC Answer Error]', err);
             }
@@ -479,6 +539,10 @@ export function useWatchParty({
               }
               entry.pendingCandidates = [];
               entry.hasCompletedInitialHandshake = true;
+
+              if (entry.pendingNegotiation) {
+                sendOfferToFirestore(entry);
+              }
             } catch (err) {
               console.error('[Zarko Studio WebRTC Set Remote Answer Error]', err);
             }
@@ -489,7 +553,6 @@ export function useWatchParty({
         }
       );
 
-      // Listen for remote ICE candidates from opposite subcollection
       const remoteCandidatesCol = isInitialCaller ? answerCandidatesRef : offerCandidatesRef;
       const unsubCandidates = onSnapshot(
         remoteCandidatesCol,
@@ -521,7 +584,6 @@ export function useWatchParty({
       entry.unsubscribers.push(unsubCallDoc, unsubCandidates);
       syncLocalTracksToPeer(entry);
 
-      // Ensure initial caller initiates offer even if both mic and camera start off
       if (isInitialCaller) {
         setTimeout(() => {
           if (
@@ -540,7 +602,7 @@ export function useWatchParty({
     [participantId, roomId, reclassifyRemoteStreams, sendOfferToFirestore, syncLocalTracksToPeer]
   );
 
-  // Initialize local mic/camera, join room in Firestore, and subscribe to real-time updates
+  // Initialize local mic/camera (audio: true), join room in Firestore, and subscribe to real-time updates
   useEffect(() => {
     let cancelled = false;
     cleanedUpRef.current = false;
@@ -585,7 +647,6 @@ export function useWatchParty({
     window.addEventListener('pagehide', handleBeforeUnload);
 
     const init = async () => {
-      // 1. Verify the room exists and is active in Firestore
       let roomSnap;
       try {
         roomSnap = await getDoc(roomDocRef);
@@ -604,18 +665,12 @@ export function useWatchParty({
 
       const initialRoomData = roomSnap.data();
 
-      // 2. Acquire local audio/video tracks if enabled
+      // Always request audio: true when mic is enabled
       let stream: MediaStream | null = null;
       if (initialMicOn || initialCamOn) {
         try {
           stream = await navigator.mediaDevices.getUserMedia({
-            audio: initialMicOn
-              ? {
-                  echoCancellation: true,
-                  noiseSuppression: true,
-                  autoGainControl: true,
-                }
-              : false,
+            audio: initialMicOn ? true : false,
             video: initialCamOn
               ? {
                   width: { ideal: 640 },
@@ -628,11 +683,7 @@ export function useWatchParty({
           if (initialMicOn) {
             try {
               stream = await navigator.mediaDevices.getUserMedia({
-                audio: {
-                  echoCancellation: true,
-                  noiseSuppression: true,
-                  autoGainControl: true,
-                },
+                audio: true,
                 video: false,
               });
               setCamOn(false);
@@ -657,6 +708,9 @@ export function useWatchParty({
       }
 
       if (stream) {
+        if (initialMicOn && stream.getAudioTracks().length === 0) {
+          console.error('[Zarko Studio Audio Error] getUserMedia succeeded without any audio track.');
+        }
         updateLocalCamStream(stream);
       }
 
@@ -685,7 +739,6 @@ export function useWatchParty({
       roomStateRef.current = seedState;
       setRoomState(seedState);
 
-      // 3. Register participant document in rooms/{roomId}/participants/{participantId}
       try {
         await setDoc(participantDocRef, {
           id: participantId,
@@ -710,7 +763,6 @@ export function useWatchParty({
         return;
       }
 
-      // 4. Listen to rooms/{roomId} for host, mediaSource, and playback sync updates
       const unsubRoom = onSnapshot(
         roomDocRef,
         (snap) => {
@@ -739,7 +791,6 @@ export function useWatchParty({
         }
       );
 
-      // 5. Listen to rooms/{roomId}/participants for presence & WebRTC peer management
       const participantsQuery = query(
         collection(db, 'rooms', roomId, 'participants'),
         orderBy('joinedAt', 'asc')
@@ -755,7 +806,6 @@ export function useWatchParty({
           setRoomState((prev) => {
             const base = prev || seedState;
             let nextHostId = base.hostId;
-            // If current host left, promote earliest remaining participant deterministically
             if (
               nextParticipants.length > 0 &&
               !nextParticipants.some((p) => p.id === nextHostId)
@@ -800,7 +850,6 @@ export function useWatchParty({
         }
       );
 
-      // 6. Listen to rooms/{roomId}/messages for live room chat
       const messagesQuery = query(
         collection(db, 'rooms', roomId, 'messages'),
         orderBy('timestamp', 'asc'),
@@ -938,7 +987,7 @@ export function useWatchParty({
     return () => clearInterval(timer);
   }, [quality, localCinemaStream]);
 
-  // Toggle Microphone
+  // Toggle Microphone — keeps stream.id stable so SDP MSIDs always match
   const toggleMic = useCallback(async () => {
     setMediaNotice(null);
     let stream = localCamStreamRef.current;
@@ -948,25 +997,23 @@ export function useWatchParty({
         stream.getAudioTracks().forEach((t) => {
           t.enabled = true;
         });
+        updateLocalCamStream(stream);
       } else {
         try {
           const audioStream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-            },
+            audio: true,
           });
           const audioTrack = audioStream.getAudioTracks()[0];
           if (audioTrack) {
             if (!stream) {
               stream = new MediaStream([audioTrack]);
-              updateLocalCamStream(stream);
             } else {
               stream.addTrack(audioTrack);
-              updateLocalCamStream(new MediaStream(stream.getTracks()));
             }
+            updateLocalCamStream(stream);
             syncAllPeersTracks();
+          } else {
+            console.error('[Zarko Studio Audio Error] Microphone stream has no audio track.');
           }
         } catch (err) {
           setMediaNotice(formatMediaPermissionError(err, 'Microphone'));
@@ -982,12 +1029,13 @@ export function useWatchParty({
       stream?.getAudioTracks().forEach((t) => {
         t.enabled = false;
       });
+      if (stream) updateLocalCamStream(stream);
       setMicOn(false);
       await updateMyParticipantDoc({ micOn: false });
     }
   }, [micOn, syncAllPeersTracks, updateLocalCamStream, updateMyParticipantDoc]);
 
-  // Toggle Camera
+  // Toggle Camera — keeps stream.id stable so existing mic audio track is never orphaned
   const toggleCam = useCallback(async () => {
     setMediaNotice(null);
     let stream = localCamStreamRef.current;
@@ -1011,7 +1059,6 @@ export function useWatchParty({
               stream?.removeTrack(t);
             });
             stream.addTrack(videoTrack);
-            stream = new MediaStream(stream.getTracks());
           }
           updateLocalCamStream(stream);
           syncAllPeersTracks();
@@ -1031,7 +1078,7 @@ export function useWatchParty({
           stream?.removeTrack(t);
         });
         const remaining = stream.getTracks();
-        const nextStream = remaining.length > 0 ? new MediaStream(remaining) : null;
+        const nextStream = remaining.length > 0 ? stream : null;
         updateLocalCamStream(nextStream);
         syncAllPeersTracks();
       }
@@ -1130,6 +1177,15 @@ export function useWatchParty({
         getDisplayMediaConstraints(qualityRef.current)
       );
 
+      if (stream.getAudioTracks().length === 0) {
+        console.error(
+          '[Zarko Studio Screen Audio Error] getDisplayMedia returned no audio track. Share a browser tab with "Share tab audio" enabled.'
+        );
+        setMediaNotice(
+          'Screen shared without audio. To stream movie sound, share a browser tab and enable "Share tab audio".'
+        );
+      }
+
       if (localCinemaStreamRef.current) {
         localCinemaStreamRef.current.getTracks().forEach((t) => t.stop());
       }
@@ -1168,6 +1224,12 @@ export function useWatchParty({
         roomStateRef.current?.mediaSource.type === 'webrtc-screen'
       ) {
         localCinemaStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+
+      if (capturedStream.getAudioTracks().length === 0) {
+        console.error(
+          '[Zarko Studio File Audio Error] Local video captureStream has no audio track.'
+        );
       }
 
       updateLocalCinemaStream(capturedStream);
@@ -1309,6 +1371,7 @@ export function useWatchParty({
     localCinemaStream,
     remoteCamStreams,
     remoteCinemaStream,
+    streamRevision,
     toggleMic,
     toggleCam,
     setQuality,

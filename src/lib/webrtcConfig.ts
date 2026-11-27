@@ -89,11 +89,7 @@ export function getDisplayMediaConstraints(preset: QualityPreset): DisplayMediaS
       height: { ideal: profile.height, max: profile.height },
       frameRate: { ideal: profile.maxFramerate, max: profile.maxFramerate },
     },
-    audio: {
-      echoCancellation: false,
-      noiseSuppression: false,
-      autoGainControl: false,
-    },
+    audio: true,
   };
 }
 
