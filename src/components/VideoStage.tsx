@@ -317,7 +317,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     };
   }, [isHtml5OrHlsPlayer, isLocalFileHostPlayer, localFileUrl, mediaSource.type, mediaSource.url]);
 
-  const handleLocalFileLoadedData = useCallback(() => {
+  const handleLocalFileLoadedData = useCallback(async () => {
     if (!isLocalFileHostPlayer || !localFileUrl || !localFileName) return;
     if (capturedFileUrlRef.current === localFileUrl) return;
     const video = videoRef.current as
@@ -332,19 +332,27 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     if (typeof captureFn !== 'function') {
       return;
     }
+    capturedFileUrlRef.current = localFileUrl;
     try {
-      const stream = captureFn.call(video, 60);
-      capturedFileUrlRef.current = localFileUrl;
-      onLocalFileStreamReady(localFileName, stream);
-      video.play().catch(() => {
+      video.muted = false;
+      try {
+        await video.play();
+        setAutoplayBlocked(false);
+      } catch (playErr) {
+        console.warn('[Zarko Studio Local File Autoplay Blocked] Retrying muted:', playErr);
+        video.muted = true;
         setAutoplayBlocked(true);
-      });
-    } catch {
-      // ignore capture errors
+        await video.play().catch(() => {});
+      }
+      const stream = captureFn.call(video, 60);
+      onLocalFileStreamReady(localFileName, stream);
+    } catch (err) {
+      capturedFileUrlRef.current = null;
+      console.error('[Zarko Studio Local File Capture Error]', err);
     }
   }, [isLocalFileHostPlayer, localFileUrl, localFileName, onLocalFileStreamReady]);
 
-  // WebRTC Cinema Stream binding (remote screen share / streamed file kept unmuted with autoPlay + playsInline)
+  // WebRTC Cinema Stream binding (remote screen share / streamed file kept unmuted with autoPlay + playsInline, retrying muted if autoplay is blocked)
   useEffect(() => {
     const el = webrtcVideoRef.current;
     if (!el || !isWebRtcViewer) return;
@@ -355,24 +363,52 @@ export const VideoStage: React.FC<VideoStageProps> = ({
       return;
     }
 
-    el.muted = isLocalPresenter;
+    let cancelled = false;
     if (el.srcObject !== streamToPlay) {
       el.srcObject = streamToPlay;
     }
 
-    const tryPlay = () => {
-      el.play().catch((err) => {
-        console.error('[Zarko Studio Remote Screen Play Error]', err);
-        setAutoplayBlocked(true);
-      });
+    const tryPlay = async () => {
+      if (cancelled) return;
+      el.muted = isLocalPresenter;
+      try {
+        await el.play();
+        if (!cancelled && !isLocalPresenter) {
+          setAutoplayBlocked(false);
+        }
+      } catch (err) {
+        console.warn('[Zarko Studio Remote Screen Play Blocked] Retrying muted:', err);
+        if (!isLocalPresenter && !cancelled) {
+          el.muted = true;
+          setAutoplayBlocked(true);
+          try {
+            await el.play();
+          } catch (mutedErr) {
+            console.error('[Zarko Studio Remote Screen Muted Play Error]', mutedErr);
+          }
+        }
+      }
     };
 
     tryPlay();
 
-    const handleAddTrack = () => {
+    const handleTrackChange = () => {
+      tryPlay();
+    };
+    const trackCleanup: Array<() => void> = [];
+    const bindTrackEvents = (track: MediaStreamTrack) => {
+      const onUnmute = () => tryPlay();
+      track.addEventListener('unmute', onUnmute);
+      trackCleanup.push(() => track.removeEventListener('unmute', onUnmute));
+    };
+    streamToPlay.getTracks().forEach(bindTrackEvents);
+
+    const handleAddTrack = (ev: MediaStreamTrackEvent) => {
+      bindTrackEvents(ev.track);
       tryPlay();
     };
     streamToPlay.addEventListener('addtrack', handleAddTrack);
+    streamToPlay.addEventListener('removetrack', handleTrackChange);
 
     let audioCheckTimer: ReturnType<typeof setTimeout> | undefined;
     if (!isLocalPresenter) {
@@ -386,7 +422,10 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     }
 
     return () => {
+      cancelled = true;
       streamToPlay.removeEventListener('addtrack', handleAddTrack);
+      streamToPlay.removeEventListener('removetrack', handleTrackChange);
+      trackCleanup.forEach((fn) => fn());
       if (audioCheckTimer) clearTimeout(audioCheckTimer);
     };
   }, [isWebRtcViewer, isLocalPresenter, localCinemaStream, remoteCinemaStream, streamRevision]);
@@ -550,9 +589,11 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   const handleResumeAutoplay = () => {
     setAutoplayBlocked(false);
     if (videoRef.current) {
+      videoRef.current.muted = false;
       videoRef.current.play().catch(() => {});
     }
     if (webrtcVideoRef.current) {
+      webrtcVideoRef.current.muted = isLocalPresenter;
       webrtcVideoRef.current.play().catch(() => {});
     }
     if (ytPlayerRef.current) {
@@ -745,11 +786,17 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
         {/* Browser Autoplay Gesture Fallback */}
         {autoplayBlocked && (
-          <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#0D0D0D]/80">
+          <div
+            className={`absolute z-20 flex items-center justify-center ${
+              isWebRtcViewer && remoteCinemaStream
+                ? 'bottom-4 inset-x-0 pointer-events-none'
+                : 'inset-0 bg-[#0D0D0D]/80'
+            }`}
+          >
             <button
               type="button"
               onClick={handleResumeAutoplay}
-              className="inline-flex items-center gap-2.5 px-6 py-3.5 rounded-full glossy-black-btn border border-[#CBCFCD]/25 text-sm font-medium text-[#CBCFCD] shadow-xl transition-transform hover:scale-[1.02]"
+              className="pointer-events-auto inline-flex items-center gap-2.5 px-6 py-3.5 rounded-full glossy-black-btn border border-[#CBCFCD]/25 text-sm font-medium text-[#CBCFCD] shadow-xl transition-transform hover:scale-[1.02]"
             >
               <Volume2 className="w-4 h-4 text-[#F2644E]" />
               <span>Tap to sync playback &amp; audio</span>

@@ -26,9 +26,10 @@ const CameraTile: React.FC<CameraTileProps> = ({
   onAudioAutoplayBlocked,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [, setTrackTick] = useState(0);
   const hasVideo =
     participant.camOn &&
-    Boolean(stream?.getVideoTracks().some((t) => t.readyState === 'live'));
+    Boolean(stream?.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled));
 
   useEffect(() => {
     const el = videoRef.current;
@@ -39,28 +40,64 @@ const CameraTile: React.FC<CameraTileProps> = ({
       return;
     }
 
-    el.muted = isMe;
+    let cancelled = false;
     if (el.srcObject !== stream) {
       el.srcObject = stream;
     }
 
-    const tryPlay = () => {
-      el.play().catch((err) => {
-        console.error(`[Zarko Studio Remote Video/Audio Play Error] (${participant.name})`, err);
-        if (!isMe) {
+    const tryPlay = async () => {
+      if (cancelled) return;
+      el.muted = isMe;
+      try {
+        await el.play();
+      } catch (err) {
+        console.warn(`[Zarko Studio Remote Video/Audio Play Blocked] (${participant.name}) retrying muted:`, err);
+        if (!isMe && !cancelled) {
+          el.muted = true;
           onAudioAutoplayBlocked();
+          try {
+            await el.play();
+          } catch (mutedErr) {
+            console.error(`[Zarko Studio Remote Muted Play Error] (${participant.name})`, mutedErr);
+          }
         }
-      });
+      }
     };
 
     tryPlay();
 
-    const handleAddTrack = () => {
+    const cleanups: Array<() => void> = [];
+    const bindTrack = (track: MediaStreamTrack) => {
+      const onState = () => {
+        setTrackTick((t) => t + 1);
+        tryPlay();
+      };
+      track.addEventListener('unmute', onState);
+      track.addEventListener('mute', onState);
+      track.addEventListener('ended', onState);
+      cleanups.push(() => {
+        track.removeEventListener('unmute', onState);
+        track.removeEventListener('mute', onState);
+        track.removeEventListener('ended', onState);
+      });
+    };
+    stream.getTracks().forEach(bindTrack);
+
+    const handleAddTrack = (ev: MediaStreamTrackEvent) => {
+      bindTrack(ev.track);
+      setTrackTick((t) => t + 1);
       tryPlay();
     };
+    const handleRemoveTrack = () => {
+      setTrackTick((t) => t + 1);
+    };
     stream.addEventListener('addtrack', handleAddTrack);
+    stream.addEventListener('removetrack', handleRemoveTrack);
     return () => {
+      cancelled = true;
       stream.removeEventListener('addtrack', handleAddTrack);
+      stream.removeEventListener('removetrack', handleRemoveTrack);
+      cleanups.forEach((fn) => fn());
     };
   }, [stream, streamRevision, isMe, participant.name, onAudioAutoplayBlocked]);
 
@@ -88,6 +125,7 @@ const CameraTile: React.FC<CameraTileProps> = ({
         autoPlay
         playsInline
         muted={isMe}
+        data-is-me={isMe ? 'true' : 'false'}
         className={`w-full h-full object-cover ${isMe ? '-scale-x-100' : ''} ${
           hasVideo ? 'opacity-100' : 'opacity-0 pointer-events-none absolute inset-0'
         }`}
@@ -151,6 +189,9 @@ export const FloatingCameras: React.FC<FloatingCamerasProps> = ({
     setAudioBlocked(false);
     const videos = containerRef.current?.querySelectorAll('video');
     videos?.forEach((v) => {
+      if (v.dataset.isMe !== 'true') {
+        v.muted = false;
+      }
       v.play().catch((err) => {
         console.error('[Zarko Studio Manual Audio Play Error]', err);
       });

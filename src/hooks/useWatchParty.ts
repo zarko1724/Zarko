@@ -52,6 +52,7 @@ interface PeerEntry {
   cinemaSenders: RTCRtpSender[];
   rawStreams: Map<string, MediaStream>;
   unsubscribers: Unsubscribe[];
+  signalQueue: Promise<void>;
 }
 
 interface UseWatchPartyOptions {
@@ -158,14 +159,16 @@ export function useWatchParty({
     [roomId, participantId]
   );
 
-  // Reclassify received MediaStreams into participant camera/voice streams vs shared cinema stream.
-  // Never drop non-cinema audio/video tracks even if streamId changed before metadata synced.
+  // Separate remote camera/voice streams from remote screen-share/movie stream cleanly
   const reclassifyRemoteStreams = useCallback(
     (latestRoomState: RoomState | null) => {
       if (!latestRoomState) return;
       const nextCamStreams: Record<string, MediaStream> = {};
       let nextCinema: MediaStream | null = null;
       const presenterId = latestRoomState.mediaSource.presenterId;
+      const isPresentingMedia =
+        latestRoomState.mediaSource.type === 'webrtc-screen' ||
+        latestRoomState.mediaSource.type === 'webrtc-file';
 
       for (const participant of latestRoomState.participants) {
         if (participant.id === participantId) continue;
@@ -173,19 +176,20 @@ export function useWatchParty({
         if (!peer) continue;
 
         const camTracks: MediaStreamTrack[] = [];
+        const isThisPresenter =
+          (isPresentingMedia && participant.id === presenterId) ||
+          Boolean(participant.isPresenting && participant.cinemaStreamId);
 
         for (const [streamId, stream] of peer.rawStreams.entries()) {
           const liveTracks = stream.getTracks().filter((t) => t.readyState === 'live');
           if (liveTracks.length === 0) continue;
 
-          if (
-            participant.cinemaStreamId &&
-            streamId === participant.cinemaStreamId &&
-            participant.id === presenterId
-          ) {
+          const matchesCinemaId =
+            Boolean(participant.cinemaStreamId) && streamId === participant.cinemaStreamId;
+
+          if (isThisPresenter && matchesCinemaId) {
             nextCinema = stream;
           } else {
-            // Treat any other live stream from this peer as part of their camera/mic feed
             for (const track of liveTracks) {
               if (!camTracks.some((t) => t.id === track.id)) {
                 camTracks.push(track);
@@ -194,8 +198,23 @@ export function useWatchParty({
           }
         }
 
+        // Fallback: if presenter is active, no exact cinemaStreamId matched yet,
+        // and peer has a second stream (or a non-camStreamId stream with video), route it to main stage
+        if (!nextCinema && isThisPresenter && participant.cinemaStreamId) {
+          for (const [streamId, stream] of peer.rawStreams.entries()) {
+            const liveTracks = stream.getTracks().filter((t) => t.readyState === 'live');
+            if (
+              liveTracks.length > 0 &&
+              streamId !== participant.camStreamId &&
+              liveTracks.some((t) => t.kind === 'video')
+            ) {
+              nextCinema = stream;
+              break;
+            }
+          }
+        }
+
         if (camTracks.length > 0) {
-          // If only one cam stream exists natively, reuse it; otherwise combine into one MediaStream
           const exactCam =
             participant.camStreamId && peer.rawStreams.get(participant.camStreamId);
           if (
@@ -215,6 +234,13 @@ export function useWatchParty({
     },
     [participantId]
   );
+
+  // Re-run stream classification whenever React commits a roomState update
+  useEffect(() => {
+    if (roomState) {
+      reclassifyRemoteStreams(roomState);
+    }
+  }, [roomState, reclassifyRemoteStreams]);
 
   const sendOfferToFirestore = useCallback(
     async (entry: PeerEntry, forceIceRestart = false) => {
@@ -242,21 +268,26 @@ export function useWatchParty({
         await entry.pc.setLocalDescription(offerDesc);
         if (!entry.pc.localDescription) return;
 
-        const nextSeq =
-          Math.max(entry.localSeq, entry.lastHandledOfferSeq, entry.lastHandledAnswerSeq) + 1;
+        const nextSeq = entry.localSeq + 1;
         entry.localSeq = nextSeq;
+
+        console.log(
+          `[WebRTC Signaling] Sending offer (seq=${nextSeq}, callId=${entry.callId}, iceRestart=${forceIceRestart})`
+        );
 
         await setDoc(
           callDocRef,
           {
             participants: entry.callId.split('_'),
             updatedAt: serverTimestamp(),
-            offer: {
-              type: 'offer',
-              sdp: entry.pc.localDescription.sdp,
-              fromId: participantId,
-              seq: nextSeq,
-            } satisfies SignalingSDP,
+            offers: {
+              [participantId]: {
+                type: 'offer',
+                sdp: entry.pc.localDescription.sdp,
+                fromId: participantId,
+                seq: nextSeq,
+              } satisfies SignalingSDP,
+            },
           },
           { merge: true }
         );
@@ -269,16 +300,31 @@ export function useWatchParty({
     [roomId, participantId]
   );
 
-  // Add ALL local audio and video tracks (mic, camera, screen share / file stream) to the peer connection
+  const applyPendingQualityToCinemaSenders = useCallback((entry: PeerEntry) => {
+    if (entry.pc.signalingState !== 'stable') return;
+    for (const sender of entry.cinemaSenders) {
+      if (sender.track?.kind === 'video') {
+        applyCinemaSenderQuality(
+          sender,
+          qualityRef.current,
+          qualityRef.current === 'auto' ? autoBitrateRef.current : undefined
+        );
+      }
+    }
+  }, []);
+
+  // Add/remove ALL local audio and video tracks (mic, camera, screen share / file stream)
   const syncLocalTracksToPeer = useCallback((entry: PeerEntry) => {
     const camStream = localCamStreamRef.current;
     const cinemaStream = localCinemaStreamRef.current;
+    let changed = false;
 
     const desiredCamTracks = camStream ? camStream.getTracks() : [];
     for (const sender of [...entry.camSenders]) {
       if (!sender.track || !desiredCamTracks.includes(sender.track)) {
         try {
           entry.pc.removeTrack(sender);
+          changed = true;
         } catch {
           // ignore if closed
         }
@@ -291,6 +337,8 @@ export function useWatchParty({
         if (!alreadyAdded) {
           const sender = entry.pc.addTrack(track, camStream);
           entry.camSenders.push(sender);
+          changed = true;
+          console.log(`[WebRTC Track] Added local cam/mic ${track.kind} track to peer`);
         }
       }
     }
@@ -300,6 +348,7 @@ export function useWatchParty({
       if (!sender.track || !desiredCinemaTracks.includes(sender.track)) {
         try {
           entry.pc.removeTrack(sender);
+          changed = true;
         } catch {
           // ignore if closed
         }
@@ -312,15 +361,14 @@ export function useWatchParty({
         if (!alreadyAdded) {
           const sender = entry.pc.addTrack(track, cinemaStream);
           entry.cinemaSenders.push(sender);
-          if (track.kind === 'video') {
-            applyCinemaSenderQuality(
-              sender,
-              qualityRef.current,
-              qualityRef.current === 'auto' ? autoBitrateRef.current : undefined
-            );
-          }
+          changed = true;
+          console.log(`[WebRTC Track] Added local screen/movie ${track.kind} track to peer`);
         }
       }
+    }
+
+    if (changed && !entry.isInitialCaller && !entry.hasCompletedInitialHandshake) {
+      entry.pendingNegotiation = true;
     }
   }, []);
 
@@ -380,6 +428,7 @@ export function useWatchParty({
         cinemaSenders: [],
         rawStreams: new Map(),
         unsubscribers: [],
+        signalQueue: Promise.resolve(),
       };
 
       peersRef.current.set(peerId, entry);
@@ -389,8 +438,16 @@ export function useWatchParty({
       const answerCandidatesRef = collection(db, 'rooms', roomId, 'calls', callId, 'answerCandidates');
 
       pc.onicecandidate = (event) => {
-        if (!event.candidate) return;
+        if (!event.candidate) {
+          console.log(`[WebRTC ICE] Finished gathering local candidates for peer ${peerId}`);
+          return;
+        }
         const targetCol = isInitialCaller ? offerCandidatesRef : answerCandidatesRef;
+        console.log(
+          `[WebRTC ICE] Sending local candidate (${event.candidate.type || 'host'}) to ${
+            isInitialCaller ? 'offerCandidates' : 'answerCandidates'
+          } for peer ${peerId}`
+        );
         addDoc(targetCol, {
           ...event.candidate.toJSON(),
           fromId: participantId,
@@ -399,8 +456,26 @@ export function useWatchParty({
         });
       };
 
+      pc.onicegatheringstatechange = () => {
+        console.log(`[WebRTC ICE Gathering] peer=${peerId} state=${pc.iceGatheringState}`);
+      };
+
+      pc.onsignalingstatechange = () => {
+        console.log(`[WebRTC Signaling] peer=${peerId} state=${pc.signalingState}`);
+        if (pc.signalingState === 'stable') {
+          applyPendingQualityToCinemaSenders(entry);
+          if (entry.pendingNegotiation && !entry.makingOffer) {
+            sendOfferToFirestore(entry);
+          }
+        }
+      };
+
       pc.onnegotiationneeded = async () => {
+        console.log(
+          `[WebRTC Negotiation] onnegotiationneeded peer=${peerId} isInitialCaller=${isInitialCaller} handshakeDone=${entry.hasCompletedInitialHandshake}`
+        );
         if (!isInitialCaller && !entry.hasCompletedInitialHandshake) {
+          entry.pendingNegotiation = true;
           return;
         }
         await sendOfferToFirestore(entry);
@@ -408,15 +483,18 @@ export function useWatchParty({
 
       pc.ontrack = (event) => {
         const stream = event.streams[0] || new MediaStream([event.track]);
+        console.log(
+          `[WebRTC Track] Remote track received from peer=${peerId} kind=${event.track.kind} trackId=${event.track.id} streamId=${stream.id}`
+        );
         entry.rawStreams.set(stream.id, stream);
 
-        if (event.track.kind === 'audio') {
-          event.track.onunmute = () => {
-            reclassifyRemoteStreams(roomStateRef.current);
-          };
-        }
+        event.track.onunmute = () => {
+          console.log(`[WebRTC Track] Remote track unmuted peer=${peerId} kind=${event.track.kind}`);
+          reclassifyRemoteStreams(roomStateRef.current);
+        };
 
         event.track.onended = () => {
+          console.log(`[WebRTC Track] Remote track ended peer=${peerId} kind=${event.track.kind}`);
           const remainingLive = stream.getTracks().some((t) => t.readyState === 'live');
           if (!remainingLive) {
             entry.rawStreams.delete(stream.id);
@@ -435,6 +513,7 @@ export function useWatchParty({
       };
 
       pc.onconnectionstatechange = () => {
+        console.log(`[WebRTC Connection State] peer=${peerId} connectionState=${pc.connectionState}`);
         if (pc.connectionState === 'connected') {
           const receivers = pc.getReceivers();
           const hasRemoteAudioTrack = receivers.some(
@@ -445,11 +524,15 @@ export function useWatchParty({
               `[Zarko Studio Audio Error] Connected to peer ${peerId}, but no live remote audio track was received.`
             );
           }
+        } else if (pc.connectionState === 'failed') {
+          console.error(`[WebRTC Connection State] Peer ${peerId} connection failed.`);
         }
       };
 
       pc.oniceconnectionstatechange = () => {
+        console.log(`[WebRTC ICE State] peer=${peerId} iceConnectionState=${pc.iceConnectionState}`);
         if (pc.iceConnectionState === 'failed') {
+          console.error(`[WebRTC ICE State] ICE failed for peer=${peerId}, attempting ICE restart`);
           if (isInitialCaller || entry.hasCompletedInitialHandshake) {
             sendOfferToFirestore(entry, true);
           }
@@ -458,95 +541,122 @@ export function useWatchParty({
 
       const unsubCallDoc = onSnapshot(
         callDocRef,
-        async (snapshot) => {
+        (snapshot) => {
           const data = snapshot.data();
           if (!data || pc.signalingState === 'closed') return;
 
-          const offer = data.offer as SignalingSDP | undefined;
-          if (
-            offer &&
-            offer.fromId !== participantId &&
-            offer.seq > entry.lastHandledOfferSeq
-          ) {
-            const offerCollision = entry.makingOffer || pc.signalingState !== 'stable';
-            if (offerCollision && !isInitialCaller) {
-              return;
-            }
-            if (offerCollision && isInitialCaller) {
-              try {
-                await pc.setLocalDescription({ type: 'rollback' });
-              } catch {
-                // ignore rollback failure
-              }
-            }
+          entry.signalQueue = entry.signalQueue
+            .then(async () => {
+              if (pc.signalingState === 'closed') return;
 
-            entry.lastHandledOfferSeq = offer.seq;
-            try {
-              await pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp });
-              for (const candidate of entry.pendingCandidates) {
-                try {
-                  await pc.addIceCandidate(new RTCIceCandidate(candidate));
-                } catch {
-                  // ignore stale candidate
+              const offersMap = (data.offers || {}) as Record<string, SignalingSDP | undefined>;
+              const offer = offersMap[peerId];
+              if (
+                offer &&
+                offer.fromId === peerId &&
+                offer.seq > entry.lastHandledOfferSeq
+              ) {
+                const offerCollision = entry.makingOffer || pc.signalingState !== 'stable';
+                if (offerCollision && !isInitialCaller) {
+                  console.warn(`[WebRTC Signaling] Ignoring colliding offer seq=${offer.seq} from ${peerId} (impolite)`);
+                } else {
+                  if (offerCollision && isInitialCaller) {
+                    console.log(`[WebRTC Signaling] Rolling back local offer for ${peerId} (polite)`);
+                    try {
+                      await pc.setLocalDescription({ type: 'rollback' });
+                    } catch {
+                      // ignore rollback failure
+                    }
+                  }
+
+                  entry.lastHandledOfferSeq = offer.seq;
+                  console.log(
+                    `[WebRTC Signaling] Received offer seq=${offer.seq} from peer=${peerId}, creating answer...`
+                  );
+                  try {
+                    await pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp });
+                    for (const candidate of entry.pendingCandidates) {
+                      try {
+                        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+                        console.log(`[WebRTC ICE] Flushed buffered remote candidate for peer=${peerId}`);
+                      } catch (iceErr) {
+                        console.error('[Zarko Studio Buffered ICE Error]', iceErr);
+                      }
+                    }
+                    entry.pendingCandidates = [];
+
+                    const answerDesc = await pc.createAnswer();
+                    await pc.setLocalDescription(answerDesc);
+                    entry.hasCompletedInitialHandshake = true;
+
+                    if (pc.localDescription) {
+                      await setDoc(
+                        callDocRef,
+                        {
+                          updatedAt: serverTimestamp(),
+                          answers: {
+                            [participantId]: {
+                              type: 'answer',
+                              sdp: pc.localDescription.sdp,
+                              fromId: participantId,
+                              seq: offer.seq,
+                            } satisfies SignalingSDP,
+                          },
+                        },
+                        { merge: true }
+                      );
+                      console.log(
+                        `[WebRTC Signaling] Sent answer seq=${offer.seq} to peer=${peerId}`
+                      );
+                    }
+
+                    applyPendingQualityToCinemaSenders(entry);
+                    if (entry.pendingNegotiation) {
+                      sendOfferToFirestore(entry);
+                    }
+                  } catch (err) {
+                    console.error('[Zarko Studio WebRTC Answer Error]', err);
+                  }
                 }
               }
-              entry.pendingCandidates = [];
 
-              const answerDesc = await pc.createAnswer();
-              await pc.setLocalDescription(answerDesc);
-              entry.hasCompletedInitialHandshake = true;
-
-              if (pc.localDescription) {
-                await setDoc(
-                  callDocRef,
-                  {
-                    updatedAt: serverTimestamp(),
-                    answer: {
-                      type: 'answer',
-                      sdp: pc.localDescription.sdp,
-                      fromId: participantId,
-                      seq: offer.seq,
-                    } satisfies SignalingSDP,
-                  },
-                  { merge: true }
+              const answersMap = (data.answers || {}) as Record<string, SignalingSDP | undefined>;
+              const answer = answersMap[peerId];
+              if (
+                answer &&
+                answer.fromId === peerId &&
+                answer.seq > entry.lastHandledAnswerSeq &&
+                answer.seq === entry.localSeq
+              ) {
+                entry.lastHandledAnswerSeq = answer.seq;
+                console.log(
+                  `[WebRTC Signaling] Received answer seq=${answer.seq} from peer=${peerId}`
                 );
-              }
-
-              if (entry.pendingNegotiation) {
-                sendOfferToFirestore(entry);
-              }
-            } catch (err) {
-              console.error('[Zarko Studio WebRTC Answer Error]', err);
-            }
-          }
-
-          const answer = data.answer as SignalingSDP | undefined;
-          if (
-            answer &&
-            answer.fromId !== participantId &&
-            answer.seq > entry.lastHandledAnswerSeq &&
-            answer.seq === entry.localSeq
-          ) {
-            entry.lastHandledAnswerSeq = answer.seq;
-            try {
-              await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
-              for (const candidate of entry.pendingCandidates) {
                 try {
-                  await pc.addIceCandidate(new RTCIceCandidate(candidate));
-                } catch {
-                  // ignore stale candidate
+                  await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
+                  for (const candidate of entry.pendingCandidates) {
+                    try {
+                      await pc.addIceCandidate(new RTCIceCandidate(candidate));
+                      console.log(`[WebRTC ICE] Flushed buffered remote candidate for peer=${peerId}`);
+                    } catch (iceErr) {
+                      console.error('[Zarko Studio Buffered ICE Error]', iceErr);
+                    }
+                  }
+                  entry.pendingCandidates = [];
+                  entry.hasCompletedInitialHandshake = true;
+
+                  applyPendingQualityToCinemaSenders(entry);
+                  if (entry.pendingNegotiation) {
+                    sendOfferToFirestore(entry);
+                  }
+                } catch (err) {
+                  console.error('[Zarko Studio WebRTC Set Remote Answer Error]', err);
                 }
               }
-              entry.pendingCandidates = [];
-              entry.hasCompletedInitialHandshake = true;
-
-              if (entry.pendingNegotiation) {
-                sendOfferToFirestore(entry);
-              }
-            } catch (err) {
-              console.error('[Zarko Studio WebRTC Set Remote Answer Error]', err);
-            }
-          }
+            })
+            .catch((err) => {
+              console.error('[Zarko Studio Signal Queue Error]', err);
+            });
         },
         (err) => {
           console.error('[Zarko Studio Call Doc Listener Error]', err);
@@ -570,8 +680,15 @@ export function useWatchParty({
             };
 
             if (pc.remoteDescription && pc.remoteDescription.type) {
-              pc.addIceCandidate(new RTCIceCandidate(candidateInit)).catch(() => {});
+              pc.addIceCandidate(new RTCIceCandidate(candidateInit))
+                .then(() => {
+                  console.log(`[WebRTC ICE] Added remote ICE candidate from peer=${peerId}`);
+                })
+                .catch((err) => {
+                  console.error(`[WebRTC ICE] Failed adding remote candidate from peer=${peerId}:`, err);
+                });
             } else {
+              console.log(`[WebRTC ICE] Buffered remote ICE candidate from peer=${peerId} (awaiting remoteDescription)`);
               entry.pendingCandidates.push(candidateInit);
             }
           });
@@ -599,7 +716,14 @@ export function useWatchParty({
 
       return entry;
     },
-    [participantId, roomId, reclassifyRemoteStreams, sendOfferToFirestore, syncLocalTracksToPeer]
+    [
+      participantId,
+      roomId,
+      applyPendingQualityToCinemaSenders,
+      reclassifyRemoteStreams,
+      sendOfferToFirestore,
+      syncLocalTracksToPeer,
+    ]
   );
 
   // Initialize local mic/camera (audio: true), join room in Firestore, and subscribe to real-time updates
@@ -665,7 +789,6 @@ export function useWatchParty({
 
       const initialRoomData = roomSnap.data();
 
-      // Always request audio: true when mic is enabled
       let stream: MediaStream | null = null;
       if (initialMicOn || initialCamOn) {
         try {
@@ -771,20 +894,18 @@ export function useWatchParty({
             return;
           }
           const data = snap.data();
-          setRoomState((prev) => {
-            const base = prev || seedState;
-            const next: RoomState = {
-              ...base,
-              hostId: typeof data.hostId === 'string' ? data.hostId : base.hostId,
-              guestsCanControl: Boolean(data.guestsCanControl),
-              mediaSource: (data.mediaSource as MediaSource) || { type: 'none' },
-              playback: (data.playback as PlaybackState) || base.playback,
-              serverTime: Date.now(),
-            };
-            roomStateRef.current = next;
-            return next;
-          });
-          reclassifyRemoteStreams(roomStateRef.current);
+          const base = roomStateRef.current || seedState;
+          const next: RoomState = {
+            ...base,
+            hostId: typeof data.hostId === 'string' ? data.hostId : base.hostId,
+            guestsCanControl: Boolean(data.guestsCanControl),
+            mediaSource: (data.mediaSource as MediaSource) || { type: 'none' },
+            playback: (data.playback as PlaybackState) || base.playback,
+            serverTime: Date.now(),
+          };
+          roomStateRef.current = next;
+          setRoomState(next);
+          reclassifyRemoteStreams(next);
         },
         (err) => {
           setJoinError(formatFirebaseError(err, 'Lost connection to room.'));
@@ -803,34 +924,32 @@ export function useWatchParty({
             return { ...p, id: d.id };
           });
 
-          setRoomState((prev) => {
-            const base = prev || seedState;
-            let nextHostId = base.hostId;
-            if (
-              nextParticipants.length > 0 &&
-              !nextParticipants.some((p) => p.id === nextHostId)
-            ) {
-              const promoted = nextParticipants[0];
-              nextHostId = promoted.id;
-              if (promoted.id === participantId) {
-                updateDoc(roomDocRef, { hostId: participantId }).catch(() => {});
-                updateDoc(participantDocRef, { isHost: true }).catch(() => {});
-              }
+          const base = roomStateRef.current || seedState;
+          let nextHostId = base.hostId;
+          if (
+            nextParticipants.length > 0 &&
+            !nextParticipants.some((p) => p.id === nextHostId)
+          ) {
+            const promoted = nextParticipants[0];
+            nextHostId = promoted.id;
+            if (promoted.id === participantId) {
+              updateDoc(roomDocRef, { hostId: participantId }).catch(() => {});
+              updateDoc(participantDocRef, { isHost: true }).catch(() => {});
             }
+          }
 
-            const normalizedParticipants = nextParticipants.map((p) => ({
-              ...p,
-              isHost: p.id === nextHostId,
-            }));
+          const normalizedParticipants = nextParticipants.map((p) => ({
+            ...p,
+            isHost: p.id === nextHostId,
+          }));
 
-            const next: RoomState = {
-              ...base,
-              hostId: nextHostId,
-              participants: normalizedParticipants,
-            };
-            roomStateRef.current = next;
-            return next;
-          });
+          const next: RoomState = {
+            ...base,
+            hostId: nextHostId,
+            participants: normalizedParticipants,
+          };
+          roomStateRef.current = next;
+          setRoomState(next);
 
           const activeIds = new Set(nextParticipants.map((p) => p.id));
           for (const p of nextParticipants) {
@@ -843,7 +962,7 @@ export function useWatchParty({
               closePeerConnection(existingPeerId);
             }
           }
-          reclassifyRemoteStreams(roomStateRef.current);
+          reclassifyRemoteStreams(next);
         },
         (err) => {
           console.error('[Zarko Studio Participants Listener Error]', err);
@@ -887,12 +1006,10 @@ export function useWatchParty({
             }
           }
 
-          setRoomState((prev) => {
-            const base = prev || seedState;
-            const next: RoomState = { ...base, messages: nextMessages };
-            roomStateRef.current = next;
-            return next;
-          });
+          const base = roomStateRef.current || seedState;
+          const next: RoomState = { ...base, messages: nextMessages };
+          roomStateRef.current = next;
+          setRoomState(next);
         },
         (err) => {
           console.error('[Zarko Studio Messages Listener Error]', err);
@@ -975,6 +1092,7 @@ export function useWatchParty({
       if (nextBitrate !== current.maxBitrateBps || nextScale !== current.scaleDownBy) {
         autoBitrateRef.current = { maxBitrateBps: nextBitrate, scaleDownBy: nextScale };
         for (const peer of peersRef.current.values()) {
+          if (peer.pc.signalingState !== 'stable') continue;
           for (const sender of peer.cinemaSenders) {
             if (sender.track?.kind === 'video') {
               applyCinemaSenderQuality(sender, 'auto', autoBitrateRef.current);
@@ -1035,7 +1153,7 @@ export function useWatchParty({
     }
   }, [micOn, syncAllPeersTracks, updateLocalCamStream, updateMyParticipantDoc]);
 
-  // Toggle Camera — keeps stream.id stable so existing mic audio track is never orphaned
+  // Toggle Camera — keeps stream.id stable and triggers renegotiation via addTrack/removeTrack
   const toggleCam = useCallback(async () => {
     setMediaNotice(null);
     let stream = localCamStreamRef.current;
@@ -1094,6 +1212,7 @@ export function useWatchParty({
     setQualityState(nextQuality);
     qualityRef.current = nextQuality;
     for (const peer of peersRef.current.values()) {
+      if (peer.pc.signalingState !== 'stable') continue;
       for (const sender of peer.cinemaSenders) {
         if (sender.track?.kind === 'video') {
           applyCinemaSenderQuality(
@@ -1228,9 +1347,16 @@ export function useWatchParty({
 
       if (capturedStream.getAudioTracks().length === 0) {
         console.error(
-          '[Zarko Studio File Audio Error] Local video captureStream has no audio track.'
+          '[Zarko Studio File Audio Error] Local video captureStream has no audio track yet.'
         );
       }
+
+      // Listen for tracks arriving slightly after captureStream() starts playing
+      capturedStream.addEventListener('addtrack', () => {
+        if (localCinemaStreamRef.current === capturedStream) {
+          syncAllPeersTracks();
+        }
+      });
 
       updateLocalCinemaStream(capturedStream);
       syncAllPeersTracks();

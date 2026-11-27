@@ -103,25 +103,6 @@ export async function applyCinemaSenderQuality(
   const profile = QUALITY_PROFILES[preset];
 
   try {
-    const settings = sender.track.getSettings?.();
-    if (settings && typeof sender.track.applyConstraints === 'function') {
-      const targetWidth = autoScaleOverride
-        ? Math.round(profile.width / autoScaleOverride.scaleDownBy)
-        : profile.width;
-      const targetHeight = autoScaleOverride
-        ? Math.round(profile.height / autoScaleOverride.scaleDownBy)
-        : profile.height;
-      await sender.track.applyConstraints({
-        width: { ideal: targetWidth },
-        height: { ideal: targetHeight },
-        frameRate: { ideal: profile.maxFramerate, max: profile.maxFramerate },
-      });
-    }
-  } catch {
-    // Some capture tracks ignore applyConstraints; sender params still apply.
-  }
-
-  try {
     const params = sender.getParameters();
     if (!params.encodings || params.encodings.length === 0) {
       params.encodings = [{}];
