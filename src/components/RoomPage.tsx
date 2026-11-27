@@ -10,6 +10,7 @@ import { VideoStage } from './VideoStage';
 interface RoomPageProps {
   roomId: string;
   displayName: string;
+  participantId: string;
   initialMicOn: boolean;
   initialCamOn: boolean;
   onLeave: () => void;
@@ -36,6 +37,7 @@ const RemoteVoiceAudioSink: React.FC<{ stream: MediaStream }> = ({ stream }) => 
 export const RoomPage: React.FC<RoomPageProps> = ({
   roomId,
   displayName,
+  participantId,
   initialMicOn,
   initialCamOn,
   onLeave,
@@ -81,6 +83,7 @@ export const RoomPage: React.FC<RoomPageProps> = ({
   } = useWatchParty({
     roomId,
     displayName,
+    participantId,
     initialMicOn,
     initialCamOn,
     isChatOpen,
@@ -169,6 +172,44 @@ export const RoomPage: React.FC<RoomPageProps> = ({
     onLeave();
   };
 
+  if (joinError) {
+    return (
+      <div className="h-dvh w-full matte-canvas text-[#0D0D0D] flex flex-col justify-between p-5 sm:p-8">
+        <header className="w-full max-w-4xl mx-auto flex items-center justify-between">
+          <span className="font-display text-xs sm:text-sm font-extrabold uppercase tracking-[0.12em] text-[#0D0D0D]">
+            ZARKO STUDIO
+          </span>
+          <span className="font-hindi text-xs text-[#0D0D0D]/65">ज़ारको स्टूडियो</span>
+        </header>
+
+        <main className="w-full max-w-md mx-auto my-auto text-center">
+          <div className="rounded-3xl glossy-surface border border-[#0D0D0D]/40 p-7 sm:p-8 text-[#CBCFCD]">
+            <h1 className="font-display text-xl sm:text-2xl font-extrabold uppercase tracking-tight">
+              {joinError === 'Room not found.' ? 'ROOM NOT FOUND' : 'UNABLE TO JOIN'}
+            </h1>
+            <p className="mt-3 text-sm font-light text-[#CBCFCD]/80">
+              {joinError}
+            </p>
+            <div className="mt-6 flex flex-col items-center">
+              <button
+                type="button"
+                onClick={handleLeave}
+                className="px-7 py-3.5 rounded-full bg-[#0D0D0D] hover:bg-[#0D0D0D]/85 border border-[#CBCFCD]/20 text-xs font-medium text-[#CBCFCD] transition-colors min-h-[44px]"
+              >
+                Back to Home
+              </button>
+              <span className="mt-2 h-[2px] w-16 rounded-full coral-glow-strip" aria-hidden="true" />
+            </div>
+          </div>
+        </main>
+
+        <footer className="text-center font-hindi text-xs text-[#0D0D0D]/55">
+          ज़ारको स्टूडियो
+        </footer>
+      </div>
+    );
+  }
+
   const isScreenSharing =
     roomState?.mediaSource.type === 'webrtc-screen' &&
     roomState.mediaSource.presenterId === socketId;
@@ -236,8 +277,8 @@ export const RoomPage: React.FC<RoomPageProps> = ({
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full glossy-black-btn text-xs font-medium text-[#CBCFCD] transition-all duration-150 whitespace-nowrap shrink-0 min-h-[38px]"
           >
             {copied ? <Check className="w-3.5 h-3.5 text-[#F2644E]" /> : <Copy className="w-3.5 h-3.5" />}
-            <span className="hidden sm:inline">{copied ? 'Copied' : 'Copy Invite Link'}</span>
-            <span className="sm:hidden">{copied ? 'Copied' : 'Invite'}</span>
+            <span className="hidden sm:inline">{copied ? 'Link copied' : 'Copy Invite Link'}</span>
+            <span className="sm:hidden">{copied ? 'Link copied' : 'Invite'}</span>
           </button>
 
           <button

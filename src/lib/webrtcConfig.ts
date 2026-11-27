@@ -67,42 +67,19 @@ export const QUALITY_PROFILES: Record<QualityPreset, QualityProfile> = {
 export const QUALITY_ORDER: QualityPreset[] = ['auto', '720p', '1080p', '1440p', '2160p'];
 
 /**
- * Default STUN servers for WebRTC NAT traversal.
- *
- * IMPORTANT FOR PRODUCTION DEPLOYMENTS ACROSS DIFFERENT NETWORKS:
- * Configure a TURN server in your server environment variables:
- *   TURN_SERVER_URL=turn:your-turn-host:3478
- *   TURN_USERNAME=your-username
- *   TURN_CREDENTIAL=your-password
- * The backend exposes configured STUN/TURN entries via GET /api/ice-servers.
+ * ICE servers used by WebRTC peer connections.
+ * Includes Google's public STUN servers.
+ * To add a TURN server for strict NATs or mobile networks, uncomment and fill in the TURN entry below:
  */
-export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
+export const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' },
+  // {
+  //   urls: 'turn:your-turn-server.example.com:3478',
+  //   username: 'your-turn-username',
+  //   credential: 'your-turn-password',
+  // },
 ];
-
-export async function fetchIceServers(): Promise<{
-  iceServers: RTCIceServer[];
-  turnConfigured: boolean;
-}> {
-  try {
-    const res = await fetch('/api/ice-servers');
-    if (!res.ok) {
-      return { iceServers: DEFAULT_ICE_SERVERS, turnConfigured: false };
-    }
-    const data = await res.json();
-    if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
-      return {
-        iceServers: data.iceServers,
-        turnConfigured: Boolean(data.turnConfigured),
-      };
-    }
-  } catch {
-    // Fallback to default STUN servers
-  }
-  return { iceServers: DEFAULT_ICE_SERVERS, turnConfigured: false };
-}
 
 export function getDisplayMediaConstraints(preset: QualityPreset): DisplayMediaStreamOptions {
   const profile = QUALITY_PROFILES[preset];
@@ -129,7 +106,6 @@ export async function applyCinemaSenderQuality(
 
   const profile = QUALITY_PROFILES[preset];
 
-  // Try updating capture constraints on the video track when supported (e.g. screen capture)
   try {
     const settings = sender.track.getSettings?.();
     if (settings && typeof sender.track.applyConstraints === 'function') {
@@ -146,10 +122,9 @@ export async function applyCinemaSenderQuality(
       });
     }
   } catch {
-    // Some capture tracks (like canvas/video captureStream) ignore applyConstraints; sender params still apply.
+    // Some capture tracks ignore applyConstraints; sender params still apply.
   }
 
-  // Apply WebRTC encoding parameters (bitrate, framerate, resolution scaling)
   try {
     const params = sender.getParameters();
     if (!params.encodings || params.encodings.length === 0) {

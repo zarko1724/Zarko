@@ -66,7 +66,7 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({
               className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-full bg-[#0D0D0D] hover:bg-[#0D0D0D]/80 border border-[#CBCFCD]/20 text-xs font-medium text-[#CBCFCD] transition-colors min-h-[44px]"
             >
               {copied ? <Check className="w-4 h-4 text-[#F2644E]" /> : <Copy className="w-4 h-4" />}
-              <span>{copied ? 'Invite Link Copied' : 'Copy Invite Link'}</span>
+              <span>{copied ? 'Link copied' : 'Copy Invite Link'}</span>
             </button>
             <span className="mt-1.5 h-[2px] w-16 rounded-full coral-glow-strip" aria-hidden="true" />
           </div>

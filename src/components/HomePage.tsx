@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
 import { ArrowRight, Plus, Users } from 'lucide-react';
+import { formatFirebaseError } from '../lib/firebase';
 import { extractRoomCode } from '../lib/videoSource';
 
 interface HomePageProps {
   onCreateRoom: (displayName: string) => Promise<void>;
-  onJoinRoom: (roomId: string, displayName: string) => void;
+  onJoinRoom: (roomId: string, displayName: string) => Promise<void>;
 }
 
 type ActiveFlow = 'idle' | 'create' | 'join';
@@ -27,13 +28,13 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
     try {
       setSubmitting(true);
       await onCreateRoom(trimmedName);
-    } catch {
-      setError('Unable to create a room right now. Please try again.');
+    } catch (err) {
+      setError(formatFirebaseError(err, 'Unable to create a room right now. Please try again.'));
       setSubmitting(false);
     }
   };
 
-  const handleJoinSubmit = (e: React.FormEvent) => {
+  const handleJoinSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     const trimmedName = displayName.trim();
@@ -46,7 +47,17 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
       setError('Enter a valid room code or invite link.');
       return;
     }
-    onJoinRoom(code, trimmedName);
+    try {
+      setSubmitting(true);
+      await onJoinRoom(code, trimmedName);
+    } catch (err) {
+      if (err instanceof Error && err.message === 'Room not found') {
+        setError('Room not found. Check the room code or invite link.');
+      } else {
+        setError(formatFirebaseError(err, 'Unable to join this room right now.'));
+      }
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -216,9 +227,10 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
             <div className="mt-6 flex flex-col items-center">
               <button
                 type="submit"
-                className="w-full inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-full bg-[#0D0D0D] hover:bg-[#0D0D0D]/85 border border-[#CBCFCD]/15 text-sm font-medium text-[#CBCFCD] transition-all duration-200 min-h-[48px]"
+                disabled={submitting}
+                className="w-full inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-full bg-[#0D0D0D] hover:bg-[#0D0D0D]/85 border border-[#CBCFCD]/15 text-sm font-medium text-[#CBCFCD] transition-all duration-200 disabled:opacity-50 min-h-[48px]"
               >
-                <span>Enter Room</span>
+                <span>{submitting ? 'Checking room...' : 'Enter Room'}</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
               <span className="mt-2 h-[2px] w-20 rounded-full coral-glow-strip" aria-hidden="true" />

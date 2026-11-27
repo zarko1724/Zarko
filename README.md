@@ -1,65 +1,52 @@
 # Zarko Studio (ज़ारको स्टूडियो)
 
-A private, real-time watch-party web app for synchronized movie nights, built-in voice and video calls, live screen sharing, direct local file streaming, and room chat.
+A serverless, real-time watch-together web app powered by **Firebase Firestore** and **WebRTC**, designed for static hosting on **Netlify**.
 
 ## Folder Structure
 
 ```
 .
-├── server.ts                      # Express + Socket.IO signaling/sync server + Vite/dist serving
-├── server/
-│   └── roomManager.ts             # Authoritative room state, playback sync, permissions & chat
+├── public/
+│   └── _redirects                 # Netlify SPA fallback (/* /index.html 200)
 ├── shared/
-│   └── types.ts                   # Shared TypeScript interfaces for rooms, media & Socket.IO events
+│   └── types.ts                   # Shared TypeScript interfaces for rooms, participants & signaling
 ├── src/
-│   ├── App.tsx                    # Client-side routing (/ and /room/:roomId)
+│   ├── App.tsx                    # Client-side routing (/ and /room/:roomId) + room verification
 │   ├── main.tsx                   # React entry point
-│   ├── index.css                  # Tailwind CSS + minimal dark-grey palette & typography
+│   ├── index.css                  # Tailwind CSS + matte silver-grey & glossy charcoal styling
 │   ├── hooks/
-│   │   └── useWatchParty.ts       # Socket.IO sync, Perfect Negotiation WebRTC mesh & adaptive bitrate
+│   │   └── useWatchParty.ts       # Firestore onSnapshot room/chat/WebRTC signaling & media hook
 │   ├── lib/
-│   │   ├── videoSource.ts         # YouTube, MP4/WebM, HLS (.m3u8), embed URL parser & validator
-│   │   └── webrtcConfig.ts        # STUN/TURN config & quality presets (Auto, 720p, 1080p, 2K, 4K)
+│   │   ├── firebase.ts            # Modular Firebase v9+ initialization (Firestore only)
+│   │   ├── roomService.ts         # Firestore room creation & existence validation
+│   │   ├── videoSource.ts         # YouTube, MP4/WebM, HLS (.m3u8) & embed URL parser
+│   │   └── webrtcConfig.ts        # ICE_SERVERS (Google STUN + TURN slot) & quality presets
 │   └── components/
 │       ├── HomePage.tsx           # Landing screen with Create Room & Join Room
-│       ├── JoinGate.tsx           # Quick display-name entry when opening a shared invite link
-│       ├── RoomPage.tsx           # Main screening room layout + persistent voice audio sink
+│       ├── JoinGate.tsx           # Quick display-name entry when opening an invite link
+│       ├── RoomPage.tsx           # Screening room layout + persistent remote voice audio sink
 │       ├── VideoStage.tsx         # Synced YouTube, HTML5/HLS, local file WebRTC stream & screen share
 │       ├── FloatingCameras.tsx    # Draggable, minimizable, hideable participant camera tiles
-│       ├── ControlBar.tsx         # Bottom bar (Mic, Cam, Share, File, Link, Quality, Chat, Leave)
+│       ├── ControlBar.tsx         # Bottom control bar (Mic, Cam, Link, File, Share, Quality, Chat, Leave)
 │       ├── ChatPanel.tsx          # Responsive side panel (desktop) / bottom sheet (mobile)
-│       └── ParticipantsPanel.tsx  # Participant list, copy invite link & host playback toggle
-├── .env.example                   # Environment variable template (including TURN config)
+│       └── ParticipantsPanel.tsx  # Participant list, Copy Invite Link & host playback toggle
+├── .env.example                   # Optional VITE_FIREBASE_* env variable template
 └── package.json
 ```
 
 ## Run Locally
 
-1. Install dependencies:
-   ```bash
-   npm install
-   ```
-2. Start the development server (Express + Socket.IO + Vite on port 3000):
-   ```bash
-   npm run dev
-   ```
-3. Open `http://localhost:3000` in your browser. Share the room link (`/room/xxxxxx`) with your partner or guests.
+```bash
+npm install
+npm run dev
+```
 
-## Deploy & TURN Server Configuration
+Open `http://localhost:3000`.
 
-WebRTC connections between two different networks (for example mobile cellular + home Wi-Fi) require a **TURN relay server** in addition to the built-in Google STUN servers.
+## Deploy to Netlify
 
-1. Set environment variables on your host (Cloud Run, Render, Railway, Fly.io, or VPS):
-   ```env
-   NODE_ENV=production
-   PORT=3000
-   TURN_SERVER_URL=turn:your-turn-domain.com:3478
-   TURN_USERNAME=your-turn-username
-   TURN_CREDENTIAL=your-turn-password
-   ```
-2. Build the frontend bundle and start the server:
-   ```bash
-   npm run build
-   npm start
-   ```
-3. Ensure your deployment runs over **HTTPS** so browsers allow microphone, camera, and `getDisplayMedia` screen sharing.
+- **Build command:** `npm run build`
+- **Publish directory:** `dist`
+- **Redirects:** `public/_redirects` (`/* /index.html 200`) is automatically copied into `dist/_redirects` so opening `/room/{roomId}` links directly works.
+- **Environment variables (optional):** Set `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, and `VITE_FIREBASE_APP_ID` in Netlify Site Settings (fallback values for `zarko-studio` are already included in `src/lib/firebase.ts`).
+- **TURN server (optional):** To support WebRTC across strict symmetric NATs/firewalls, add your TURN server credentials to `ICE_SERVERS` in `src/lib/webrtcConfig.ts`.
