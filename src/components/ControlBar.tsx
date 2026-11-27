@@ -64,7 +64,7 @@ export const ControlBar: React.FC<ControlBarProps> = ({
   const activeProfile = QUALITY_PROFILES[quality];
 
   return (
-    <footer className="relative z-30 w-full shrink-0">
+    <footer className="relative z-[9999] w-full shrink-0 pb-[calc(84px+env(safe-area-inset-bottom))]">
       <div className="max-w-6xl mx-auto rounded-3xl sm:rounded-full glossy-surface border border-[#0D0D0D]/40 px-3 sm:px-5 py-2.5 flex items-center justify-between gap-2 overflow-x-auto no-scrollbar text-[#CBCFCD]">
         {/* Call Controls: Mic & Camera (NO speaker mute button by design) */}
         <div className="flex items-center gap-2 shrink-0">
@@ -178,7 +178,7 @@ export const ControlBar: React.FC<ControlBarProps> = ({
             </button>
 
             {qualityOpen && (
-              <div className="fixed sm:absolute bottom-20 sm:bottom-14 right-3 sm:right-0 w-72 rounded-3xl glossy-surface border border-[#CBCFCD]/20 p-3.5 z-50 text-[#CBCFCD]">
+              <div className="fixed sm:absolute bottom-[calc(152px+env(safe-area-inset-bottom))] sm:bottom-14 right-3 sm:right-0 w-72 rounded-3xl glossy-surface border border-[#CBCFCD]/20 p-3.5 z-[9999] text-[#CBCFCD]">
                 <div className="px-2 py-1.5 border-b border-[#CBCFCD]/15 mb-2.5">
                   <p className="font-display text-xs font-bold uppercase tracking-wide text-[#CBCFCD]">
                     STREAM QUALITY
