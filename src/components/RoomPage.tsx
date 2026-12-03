@@ -3,6 +3,7 @@ import { Check, Copy, Lock, Unlock, Users, X } from 'lucide-react';
 import { useWatchParty } from '../hooks/useWatchParty';
 import { ChatPanel } from './ChatPanel';
 import { ControlBar } from './ControlBar';
+import { DebugPanel } from './DebugPanel';
 import { FloatingCameras } from './FloatingCameras';
 import { ParticipantsPanel } from './ParticipantsPanel';
 import { VideoStage } from './VideoStage';
@@ -51,6 +52,8 @@ export const RoomPage: React.FC<RoomPageProps> = ({
     remoteCamStreams,
     remoteCinemaStream,
     streamRevision,
+    debugInfo,
+    refreshDebugStats,
     toggleMic,
     toggleCam,
     setQuality,
@@ -374,6 +377,9 @@ export const RoomPage: React.FC<RoomPageProps> = ({
         onToggleGuestControl={toggleGuestControl}
         onClose={() => setShowParticipants(false)}
       />
+
+      {/* Floating Debug Button & Overlay */}
+      <DebugPanel debugInfo={debugInfo} onRefreshStats={refreshDebugStats} />
     </div>
   );
 };

@@ -1,4 +1,4 @@
-import type { QualityPreset } from '../../shared/types';
+import type { IceConfigSummary, QualityPreset } from '../../shared/types';
 
 export interface QualityProfile {
   id: QualityPreset;
@@ -66,20 +66,178 @@ export const QUALITY_PROFILES: Record<QualityPreset, QualityProfile> = {
 
 export const QUALITY_ORDER: QualityPreset[] = ['auto', '720p', '1080p', '1440p', '2160p'];
 
-/**
- * ICE servers used by WebRTC peer connections.
- * Includes Google's public STUN servers.
- * To add a TURN server for strict NATs or mobile networks, uncomment and fill in the TURN entry below:
- */
-export const ICE_SERVERS: RTCIceServer[] = [
+const GOOGLE_STUN_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
-  // {
-  //   urls: 'turn:your-turn-server.example.com:3478',
-  //   username: 'your-turn-username',
-  //   credential: 'your-turn-password',
-  // },
 ];
+
+const KNOWN_VITE_ENV_KEYS = [
+  'VITE_FIREBASE_API_KEY',
+  'VITE_FIREBASE_AUTH_DOMAIN',
+  'VITE_FIREBASE_PROJECT_ID',
+  'VITE_FIREBASE_STORAGE_BUCKET',
+  'VITE_FIREBASE_MESSAGING_SENDER_ID',
+  'VITE_FIREBASE_APP_ID',
+  'VITE_METERED_TURN_URL',
+  'VITE_METERED_TURN_URLS',
+  'VITE_METERED_TURN_USERNAME',
+  'VITE_METERED_TURN_CREDENTIAL',
+  'VITE_METERED_TURN_PASSWORD',
+  'VITE_METERED_DOMAIN',
+  'VITE_METERED_API_KEY',
+  'VITE_TURN_URL',
+  'VITE_TURN_USERNAME',
+  'VITE_TURN_CREDENTIAL',
+] as const;
+
+function readRuntimeViteEnv(key: string): string {
+  const winEnv = (
+    typeof window !== 'undefined'
+      ? (window as unknown as { __ENV__?: Record<string, unknown> }).__ENV__
+      : undefined
+  );
+  const fromWin = winEnv && typeof winEnv[key] === 'string' ? (winEnv[key] as string).trim() : '';
+  if (fromWin) return fromWin;
+
+  const envObj = import.meta.env as unknown as Record<string, unknown>;
+  const raw = envObj?.[key];
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function parseTurnUrls(rawUrl: string): string[] {
+  if (!rawUrl) return [];
+  return rawUrl
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function buildStaticTurnServers(): RTCIceServer[] {
+  const rawUrls =
+    readRuntimeViteEnv('VITE_METERED_TURN_URLS') ||
+    readRuntimeViteEnv('VITE_METERED_TURN_URL') ||
+    readRuntimeViteEnv('VITE_TURN_URLS') ||
+    readRuntimeViteEnv('VITE_TURN_URL');
+
+  const username =
+    readRuntimeViteEnv('VITE_METERED_TURN_USERNAME') || readRuntimeViteEnv('VITE_TURN_USERNAME');
+  const credential =
+    readRuntimeViteEnv('VITE_METERED_TURN_CREDENTIAL') ||
+    readRuntimeViteEnv('VITE_METERED_TURN_PASSWORD') ||
+    readRuntimeViteEnv('VITE_TURN_CREDENTIAL') ||
+    readRuntimeViteEnv('VITE_TURN_PASSWORD');
+
+  const urls = parseTurnUrls(rawUrls);
+  if (urls.length === 0) return [];
+
+  return urls.map((url) => ({
+    urls: url,
+    ...(username ? { username } : {}),
+    ...(credential ? { credential } : {}),
+  }));
+}
+
+export function getViteEnvFlags(): Array<{ name: string; defined: boolean }> {
+  const envObj = import.meta.env as unknown as Record<string, unknown>;
+  const dynamicViteKeys = Object.keys(envObj || {}).filter((k) => k.startsWith('VITE_'));
+  const allKeys = Array.from(new Set([...KNOWN_VITE_ENV_KEYS, ...dynamicViteKeys]));
+  return allKeys.map((name) => ({
+    name,
+    defined: readRuntimeViteEnv(name).length > 0,
+  }));
+}
+
+export function summarizeIceServers(servers: RTCIceServer[]): IceConfigSummary {
+  let stunCount = 0;
+  let turnCount = 0;
+  let hasTurnUsername = false;
+  let hasTurnCredential = false;
+
+  for (const server of servers) {
+    const urlList = Array.isArray(server.urls) ? server.urls : [server.urls];
+    for (const u of urlList) {
+      const lower = String(u || '').toLowerCase();
+      if (lower.startsWith('turn:') || lower.startsWith('turns:')) {
+        turnCount += 1;
+        if (typeof server.username === 'string' && server.username.trim().length > 0) {
+          hasTurnUsername = true;
+        }
+        if (typeof server.credential === 'string' && server.credential.trim().length > 0) {
+          hasTurnCredential = true;
+        }
+      } else if (lower.startsWith('stun:') || lower.startsWith('stuns:')) {
+        stunCount += 1;
+      }
+    }
+  }
+
+  let turnWarning: string | null = null;
+  if (turnCount === 0) {
+    turnWarning =
+      'WARNING: No TURN server configured. Mobile/cellular or symmetric NAT peers will show black video / no audio.';
+  } else if (!hasTurnUsername || !hasTurnCredential) {
+    turnWarning =
+      'WARNING: TURN URL loaded but TURN username or credential is missing. Relay connections may fail.';
+  }
+
+  return {
+    stunCount,
+    turnCount,
+    hasTurnUsername,
+    hasTurnCredential,
+    turnWarning,
+    viteEnvFlags: getViteEnvFlags(),
+  };
+}
+
+export const ICE_SERVERS: RTCIceServer[] = [
+  ...GOOGLE_STUN_SERVERS,
+  ...buildStaticTurnServers(),
+];
+
+export async function resolveIceServers(): Promise<{
+  iceServers: RTCIceServer[];
+  summary: IceConfigSummary;
+  note?: string;
+}> {
+  const baseServers: RTCIceServer[] = [...GOOGLE_STUN_SERVERS];
+  const staticTurns = buildStaticTurnServers();
+  baseServers.push(...staticTurns);
+
+  const meteredDomain = readRuntimeViteEnv('VITE_METERED_DOMAIN');
+  const meteredApiKey = readRuntimeViteEnv('VITE_METERED_API_KEY');
+  let note: string | undefined;
+
+  if (meteredDomain && meteredApiKey) {
+    const normalizedHost = meteredDomain.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    const apiUrl = `https://${normalizedHost}/api/v1/turn/credentials?apiKey=${encodeURIComponent(
+      meteredApiKey
+    )}`;
+    try {
+      const res = await fetch(apiUrl);
+      if (res.ok) {
+        const fetched = (await res.json()) as RTCIceServer[];
+        if (Array.isArray(fetched)) {
+          for (const item of fetched) {
+            if (!item || !item.urls) continue;
+            baseServers.push(item);
+          }
+          note = `Fetched ${fetched.length} ICE entries from Metered API`;
+        }
+      } else {
+        note = `Metered API returned HTTP ${res.status}`;
+      }
+    } catch (err) {
+      note = `Metered API fetch failed: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  return {
+    iceServers: baseServers,
+    summary: summarizeIceServers(baseServers),
+    note,
+  };
+}
 
 export function getDisplayMediaConstraints(preset: QualityPreset): DisplayMediaStreamOptions {
   const profile = QUALITY_PROFILES[preset];

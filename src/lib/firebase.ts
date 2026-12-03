@@ -1,7 +1,7 @@
 import { getApp, getApps, initializeApp } from 'firebase/app';
 import { getFirestore } from 'firebase/firestore';
 
-const firebaseConfig = {
+export const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY || 'AIzaSyA-9kSJv2fYLm8ILujU0V4d8HuYN5qCmcg',
   authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || 'zarko-studio.firebaseapp.com',
   projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || 'zarko-studio',
