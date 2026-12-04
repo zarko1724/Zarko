@@ -29,7 +29,13 @@ import type {
   YouTubeAction,
   YouTubePlaybackState,
 } from '../../shared/types';
-import { db, firebaseConfig, formatFirebaseError } from '../lib/firebase';
+import {
+  db,
+  ensureSignedIn,
+  firebaseConfig,
+  formatFirebaseError,
+  getCachedIdToken,
+} from '../lib/firebase';
 import { countActiveParticipants, MAX_ROOM_PARTICIPANTS } from '../lib/roomService';
 
 interface UseWatchPartyOptions {
@@ -66,12 +72,20 @@ function sendKeepaliveLeaveCommit(roomId: string, participantId: string): void {
   const apiKey = encodeURIComponent(firebaseConfig.apiKey);
   const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/(default)/documents:commit?key=${apiKey}`;
   const docName = `projects/${projectId}/databases/(default)/documents/rooms/${roomId}/participants/${participantId}`;
+  const idToken = getCachedIdToken();
 
   try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (idToken) {
+      headers.Authorization = `Bearer ${idToken}`;
+    }
+
     fetch(url, {
       method: 'POST',
       keepalive: true,
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         writes: [
           {
@@ -217,6 +231,7 @@ export function useWatchParty({
   const [roomState, setRoomState] = useState<RoomState | null>(null);
   const [unreadCount, setUnreadCount] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
+  const [chatError, setChatError] = useState<string | null>(null);
   const [partnerToast, setPartnerToast] = useState<string | null>(null);
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
@@ -251,6 +266,8 @@ export function useWatchParty({
   const joinedSuccessfullyRef = useRef(false);
   const localFileInfoRef = useRef<ParticipantFileInfo | null>(null);
   const localAdPlayingRef = useRef<boolean>(false);
+  const lastRoomTotalCountRef = useRef<number>(-1);
+  const lastRoomActiveCountRef = useRef<number>(-1);
 
   isChatVisibleRef.current = isChatVisible;
 
@@ -376,10 +393,13 @@ export function useWatchParty({
     window.addEventListener('pagehide', handlePageHide);
 
     const init = async () => {
+      const authUser = await ensureSignedIn();
+
       let roomSnap;
       try {
         roomSnap = await getDoc(roomDocRef);
       } catch (err) {
+        console.error('[Zarko Studio Room Error] Failed to load room:', err);
         if (!cancelled) {
           setJoinError(formatFirebaseError(err, 'Unable to connect to the room.'));
         }
@@ -404,23 +424,31 @@ export function useWatchParty({
           : MAX_ROOM_PARTICIPANTS;
 
       let existingSelfDoc = false;
-      let totalParticipantsAfterJoin = 1;
-
       try {
-        const existingSnap = await getDocs(collection(db, 'rooms', roomId, 'participants'));
+        const selfSnap = await getDoc(participantDocRef);
         if (cancelled) return;
-        const activeOthers = countActiveParticipants(existingSnap.docs, participantId);
-        if (activeOthers >= maxParticipants) {
-          setJoinError('Room is full');
-          return;
-        }
-        existingSelfDoc = existingSnap.docs.some((d) => d.id === participantId);
-        totalParticipantsAfterJoin = existingSelfDoc
-          ? existingSnap.size
-          : existingSnap.size + 1;
-      } catch {
-        // Proceed if participant pre-check is temporarily unavailable
+        existingSelfDoc = selfSnap.exists();
+      } catch (err) {
+        console.error('[Zarko Studio Participant Error] Failed self check:', err);
       }
+
+      const knownActiveCount =
+        typeof initialRoomData.activeParticipantCount === 'number' &&
+        Number.isFinite(initialRoomData.activeParticipantCount)
+          ? initialRoomData.activeParticipantCount
+          : 0;
+      if (!existingSelfDoc && knownActiveCount >= maxParticipants) {
+        setJoinError('Room is full');
+        return;
+      }
+
+      const knownTotalCount =
+        typeof initialRoomData.participantCount === 'number' &&
+        Number.isFinite(initialRoomData.participantCount)
+          ? initialRoomData.participantCount
+          : 0;
+      lastRoomTotalCountRef.current = knownTotalCount;
+      lastRoomActiveCountRef.current = knownActiveCount;
 
       const amHost = initialRoomData.hostId === participantId;
       const role: ParticipantRole = amHost ? 'host' : 'guest';
@@ -452,12 +480,14 @@ export function useWatchParty({
       setRoomState(seedState);
 
       const cleanName = displayNameRef.current.trim().slice(0, 32) || 'Guest';
+      const effectiveUserId = authUser?.uid || participantId;
 
       try {
         if (existingSelfDoc) {
           // Rejoin / refresh: preserve original joinedAt, update lastJoinedAt, reset leftAt, increment joinCount
           await updateDoc(participantDocRef, {
             clientId: participantId,
+            userId: effectiveUserId,
             name: cleanName,
             role,
             isHost: amHost,
@@ -474,6 +504,7 @@ export function useWatchParty({
           await setDoc(participantDocRef, {
             id: participantId,
             clientId: participantId,
+            userId: effectiveUserId,
             name: cleanName,
             role,
             isHost: amHost,
@@ -490,6 +521,7 @@ export function useWatchParty({
         }
         joinedSuccessfullyRef.current = true;
       } catch (err) {
+        console.error('[Zarko Studio Participant Error] Failed to save participant join:', err);
         if (!cancelled) {
           setJoinError(formatFirebaseError(err, 'Unable to join this room.'));
         }
@@ -501,11 +533,20 @@ export function useWatchParty({
         return;
       }
 
-      // Update room document participantCount and lastActivityAt when someone enters
+      // Update room document counts and lastActivityAt when someone enters
+      const nextTotalEstimate = existingSelfDoc
+        ? Math.max(knownTotalCount, 1)
+        : knownTotalCount + 1;
+      const nextActiveEstimate = Math.min(maxParticipants, knownActiveCount + 1);
+      lastRoomTotalCountRef.current = nextTotalEstimate;
+      lastRoomActiveCountRef.current = nextActiveEstimate;
       updateDoc(roomDocRef, {
-        participantCount: totalParticipantsAfterJoin,
+        participantCount: nextTotalEstimate,
+        activeParticipantCount: nextActiveEstimate,
         lastActivityAt: serverTimestamp(),
-      }).catch(() => {});
+      }).catch((err) => {
+        console.error('[Zarko Studio Room Error] Failed to update room participant count:', err);
+      });
 
       setConnectionStatus('connected');
 
@@ -559,6 +600,21 @@ export function useWatchParty({
             updateDoc(roomDocRef, { hostId: participantId }).catch(() => {});
             updateDoc(participantDocRef, { role: 'host', isHost: true }).catch(() => {});
           }
+        }
+
+        if (
+          isCommittedSnapshot &&
+          joinedSuccessfullyRef.current &&
+          nextHostId === participantId &&
+          (rawList.length !== lastRoomTotalCountRef.current ||
+            activeParticipants.length !== lastRoomActiveCountRef.current)
+        ) {
+          lastRoomTotalCountRef.current = rawList.length;
+          lastRoomActiveCountRef.current = activeParticipants.length;
+          updateDoc(roomDocRef, {
+            participantCount: rawList.length,
+            activeParticipantCount: activeParticipants.length,
+          }).catch(() => {});
         }
 
         const normalizedParticipants = activeParticipants.map((p) => ({
@@ -790,26 +846,29 @@ export function useWatchParty({
       const unsubMessages = onSnapshot(
         messagesQuery,
         (snap) => {
-          const nextMessages: ChatMessage[] = snap.docs.map((d) => {
-            const m = d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
-            const senderClientId =
-              typeof m.senderClientId === 'string'
-                ? m.senderClientId
-                : typeof m.senderId === 'string'
-                  ? m.senderId
-                  : '';
-            const createdMs =
-              parseTimestampMs(m.createdAt) ??
-              (typeof m.timestamp === 'number' ? m.timestamp : Date.now());
-            return {
-              id: d.id,
-              senderId: senderClientId,
-              senderClientId,
-              senderName: typeof m.senderName === 'string' ? m.senderName : 'Guest',
-              text: typeof m.text === 'string' ? m.text : '',
-              timestamp: createdMs,
-            };
-          });
+          setChatError(null);
+          const nextMessages: ChatMessage[] = snap.docs
+            .map((d) => {
+              const m = d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
+              const senderClientId =
+                typeof m.senderClientId === 'string'
+                  ? m.senderClientId
+                  : typeof m.senderId === 'string'
+                    ? m.senderId
+                    : '';
+              const createdMs =
+                parseTimestampMs(m.createdAt) ??
+                (typeof m.timestamp === 'number' ? m.timestamp : Date.now());
+              return {
+                id: d.id,
+                senderId: senderClientId,
+                senderClientId,
+                senderName: typeof m.senderName === 'string' ? m.senderName : 'Guest',
+                text: typeof m.text === 'string' ? m.text : '',
+                timestamp: createdMs,
+              };
+            })
+            .sort((a, b) => a.timestamp - b.timestamp);
 
           if (!initialMessagesLoadedRef.current) {
             nextMessages.forEach((m) => seenMessageIdsRef.current.add(m.id));
@@ -834,7 +893,9 @@ export function useWatchParty({
           roomStateRef.current = next;
           setRoomState(next);
         },
-        () => {
+        (err) => {
+          console.error('[Zarko Studio Chat Error] Failed to load chat messages:', err);
+          setChatError(formatFirebaseError(err, 'Unable to load chat history.'));
           setConnectionStatus('reconnecting');
         }
       );
@@ -1056,22 +1117,35 @@ export function useWatchParty({
   );
 
   const sendChatMessage = useCallback(
-    async (text: string) => {
+    async (text: string): Promise<boolean> => {
       const trimmed = text.trim().slice(0, 1000);
-      if (!trimmed) return;
+      if (!trimmed) return false;
       const cleanName = displayNameRef.current.trim().slice(0, 32) || 'Guest';
+      setChatError(null);
       try {
+        const user = await ensureSignedIn();
+        if (!user) {
+          console.error(
+            '[Zarko Studio Chat Error] User is not signed in. Enable Anonymous Auth in Firebase Console.'
+          );
+        }
+        const senderUid = user?.uid || participantId;
         await addDoc(collection(db, 'rooms', roomId, 'messages'), {
           text: trimmed,
           senderName: cleanName,
+          senderId: senderUid,
           senderClientId: participantId,
+          senderUid,
           createdAt: serverTimestamp(),
         });
         updateDoc(doc(db, 'rooms', roomId), {
           lastActivityAt: serverTimestamp(),
         }).catch(() => {});
+        return true;
       } catch (err) {
-        setNotice(formatFirebaseError(err, 'Failed to send chat message.'));
+        console.error('[Zarko Studio Chat Error] Failed to save chat message:', err);
+        setChatError(formatFirebaseError(err, 'Failed to save message. Please try again.'));
+        return false;
       }
     },
     [participantId, roomId]
@@ -1100,15 +1174,17 @@ export function useWatchParty({
           status: 'ended',
           endedAt: serverTimestamp(),
           lastActivityAt: serverTimestamp(),
+          activeParticipantCount: 0,
           active: false,
         });
       } else {
         await updateDoc(roomDocRef, {
+          activeParticipantCount: remainingOnlineCount,
           lastActivityAt: serverTimestamp(),
         });
       }
-    } catch {
-      // ignore cleanup error
+    } catch (err) {
+      console.error('[Zarko Studio Room Error] Failed during room leave cleanup:', err);
     }
   }, [participantId, roomId]);
 
@@ -1160,6 +1236,8 @@ export function useWatchParty({
     connectionStatus,
     notice,
     clearNotice: () => setNotice(null),
+    chatError,
+    clearChatError: () => setChatError(null),
     partnerToast,
     clearPartnerToast: () => setPartnerToast(null),
     reportLocalFile,

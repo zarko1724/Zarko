@@ -7,7 +7,7 @@ import {
   setDoc,
   Timestamp,
 } from 'firebase/firestore';
-import { db } from './firebase';
+import { db, ensureSignedIn } from './firebase';
 
 const ROOM_CODE_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 const ROOM_ID_REGEX = /^[a-zA-Z0-9_-]{3,32}$/;
@@ -138,8 +138,9 @@ export function countActiveParticipants(
 export async function createFirestoreRoom(
   displayName: string
 ): Promise<{ roomId: string; hostId: string }> {
+  const user = await ensureSignedIn();
   const cleanHostName = displayName.trim().replace(/\s+/g, ' ').slice(0, 32) || 'Host';
-  const hostId = generateParticipantId();
+  const hostId = user?.uid || generateParticipantId();
 
   // Generate a unique 6-character room ID
   let roomId = randomRoomCode(6);
@@ -152,9 +153,11 @@ export async function createFirestoreRoom(
   await setDoc(doc(db, 'rooms', roomId), {
     hostName: cleanHostName,
     hostId,
+    hostUid: user?.uid || null,
     createdAt: serverTimestamp(),
     lastActivityAt: serverTimestamp(),
     participantCount: 0,
+    activeParticipantCount: 0,
     status: 'active',
     endedAt: null,
     active: true,
@@ -210,6 +213,7 @@ export async function checkRoomExists(
       maxParticipants: MAX_ROOM_PARTICIPANTS,
     };
   }
+  await ensureSignedIn();
   const snap = await getDoc(doc(db, 'rooms', trimmed));
   if (!snap.exists()) {
     return {
@@ -235,7 +239,12 @@ export async function checkRoomExists(
       const activeCount = countActiveParticipants(participantsSnap.docs, excludeClientId);
       isFull = activeCount >= maxParticipants;
     } catch {
-      isFull = false;
+      const activeCount =
+        typeof data.activeParticipantCount === 'number' &&
+        Number.isFinite(data.activeParticipantCount)
+          ? data.activeParticipantCount
+          : 0;
+      isFull = activeCount >= maxParticipants;
     }
   }
 

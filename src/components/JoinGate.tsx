@@ -62,7 +62,7 @@ export const JoinGate: React.FC<JoinGateProps> = ({ roomId, onJoin, onBackHome }
                 setDisplayName(e.target.value);
                 if (error) setError(null);
               }}
-              placeholder="Your name"
+              placeholder="e.g., Komal"
               maxLength={32}
               autoFocus
               className="w-full px-4 py-3.5 rounded-2xl bg-[#0D0D0D]/60 border border-[#CBCFCD]/20 text-sm text-[#CBCFCD] placeholder:text-[#CBCFCD]/40 focus:outline-none focus:border-[#CBCFCD]/70 transition-colors"

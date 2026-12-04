@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { FileVideo, LogOut, Share2, Tv, Users, WifiOff, X } from 'lucide-react';
 import { useWatchParty } from '../hooks/useWatchParty';
 import { ChatPanel } from './ChatPanel';
@@ -27,6 +27,8 @@ export const RoomPage: React.FC<RoomPageProps> = ({
   const [inviteDismissedOrToggled, setInviteDismissedOrToggled] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isFullscreenChatOpen, setIsFullscreenChatOpen] = useState(false);
+  const [showJoinSavedToast, setShowJoinSavedToast] = useState(false);
+  const joinToastShownRef = useRef(false);
 
   const isChatVisible = !isFullscreen || isFullscreenChatOpen;
 
@@ -45,6 +47,8 @@ export const RoomPage: React.FC<RoomPageProps> = ({
     connectionStatus,
     notice,
     clearNotice,
+    chatError,
+    clearChatError,
     partnerToast,
     clearPartnerToast,
     reportLocalFile,
@@ -67,6 +71,17 @@ export const RoomPage: React.FC<RoomPageProps> = ({
       setShowInvite(false);
     }
   }, [partnerOnline, inviteDismissedOrToggled, showInvite]);
+
+  // Show automatic corner toast for ~2 seconds on joining a room
+  useEffect(() => {
+    if (joinError || !roomState || joinToastShownRef.current) return;
+    joinToastShownRef.current = true;
+    setShowJoinSavedToast(true);
+    const timer = setTimeout(() => {
+      setShowJoinSavedToast(false);
+    }, 2200);
+    return () => clearTimeout(timer);
+  }, [joinError, roomState]);
 
   const handleToggleInvite = () => {
     setInviteDismissedOrToggled(true);
@@ -323,10 +338,12 @@ export const RoomPage: React.FC<RoomPageProps> = ({
                 ytPlayback={roomState?.ytPlayback ?? null}
                 messages={roomState?.messages || []}
                 unreadCount={unreadCount}
+                chatError={chatError}
                 isFullscreenChatOpen={isFullscreenChatOpen}
                 onFullscreenChange={handleFullscreenChange}
                 onToggleFullscreenChat={() => setIsFullscreenChatOpen((o) => !o)}
                 onSendMessage={sendChatMessage}
+                onClearChatError={clearChatError}
                 onSetAdPlaying={setAdPlayingState}
                 onEmitYouTubeAction={emitYouTubeAction}
                 onDismissToast={clearPartnerToast}
@@ -341,10 +358,12 @@ export const RoomPage: React.FC<RoomPageProps> = ({
                 playback={roomState?.playback ?? null}
                 messages={roomState?.messages || []}
                 unreadCount={unreadCount}
+                chatError={chatError}
                 isFullscreenChatOpen={isFullscreenChatOpen}
                 onFullscreenChange={handleFullscreenChange}
                 onToggleFullscreenChat={() => setIsFullscreenChatOpen((o) => !o)}
                 onSendMessage={sendChatMessage}
+                onClearChatError={clearChatError}
                 onReportLocalFile={reportLocalFile}
                 onEmitPlaybackAction={emitPlaybackAction}
                 onDismissToast={clearPartnerToast}
@@ -360,6 +379,8 @@ export const RoomPage: React.FC<RoomPageProps> = ({
               messages={roomState?.messages || []}
               selfId={selfId}
               onSendMessage={sendChatMessage}
+              chatError={chatError}
+              onClearChatError={clearChatError}
             />
           </div>
         )}
@@ -380,6 +401,18 @@ export const RoomPage: React.FC<RoomPageProps> = ({
           }}
           onClose={() => setShowParticipants(false)}
         />
+      )}
+
+      {/* Automatic 2-second join notice toast */}
+      {showJoinSavedToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-14 right-3 sm:top-16 sm:right-5 z-50 pointer-events-none rounded-full glossy-surface border border-[#CBCFCD]/25 px-3.5 py-2 shadow-xl flex items-center gap-2 text-[11px] sm:text-xs font-light text-[#CBCFCD]"
+        >
+          <span className="w-1.5 h-1.5 rounded-full coral-glow-dot shrink-0" aria-hidden="true" />
+          <span>Room activity and chat messages are saved.</span>
+        </div>
       )}
     </div>
   );

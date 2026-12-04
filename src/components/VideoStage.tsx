@@ -43,10 +43,12 @@ interface VideoStageProps {
   playback: PlaybackState | null;
   messages: ChatMessage[];
   unreadCount: number;
+  chatError?: string | null;
   isFullscreenChatOpen: boolean;
   onFullscreenChange: (isFs: boolean) => void;
   onToggleFullscreenChat: () => void;
-  onSendMessage: (text: string) => void;
+  onSendMessage: (text: string) => Promise<boolean> | void;
+  onClearChatError?: () => void;
   onReportLocalFile: (info: ParticipantFileInfo | null) => Promise<void>;
   onEmitPlaybackAction: (
     action: PlaybackAction,
@@ -141,10 +143,12 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   playback,
   messages,
   unreadCount,
+  chatError,
   isFullscreenChatOpen,
   onFullscreenChange,
   onToggleFullscreenChat,
   onSendMessage,
+  onClearChatError,
   onReportLocalFile,
   onEmitPlaybackAction,
   onDismissToast,
@@ -1121,6 +1125,8 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 messages={messages}
                 selfId={participantId}
                 onSendMessage={onSendMessage}
+                chatError={chatError}
+                onClearChatError={onClearChatError}
                 onClose={onToggleFullscreenChat}
               />
             </div>

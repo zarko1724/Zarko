@@ -9,7 +9,7 @@ import { JoinGate } from './components/JoinGate';
 import { OfflineScreen } from './components/OfflineScreen';
 import { RoomPage } from './components/RoomPage';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
-import { formatFirebaseError } from './lib/firebase';
+import { ensureSignedIn, formatFirebaseError } from './lib/firebase';
 import {
   checkRoomExists,
   createFirestoreRoom,
@@ -79,9 +79,11 @@ export default function App() {
     setCheckingRoom(true);
     setRoomCheckError(null);
 
-    const persistentClientId = generateParticipantId();
-
-    checkRoomExists(routeRoomId, persistentClientId)
+    ensureSignedIn()
+      .then((user) => {
+        const persistentClientId = user?.uid || generateParticipantId();
+        return checkRoomExists(routeRoomId, persistentClientId);
+      })
       .then((res) => {
         if (cancelled) return;
         if (!res.exists) {
@@ -129,7 +131,8 @@ export default function App() {
 
   const handleJoinFromHome = useCallback(
     async (roomId: string, displayName: string) => {
-      const clientId = generateParticipantId();
+      const user = await ensureSignedIn();
+      const clientId = user?.uid || generateParticipantId();
       const check = await checkRoomExists(roomId, clientId);
       if (!check.exists) {
         throw new Error('Room not found');
@@ -153,12 +156,13 @@ export default function App() {
   );
 
   const handleJoinFromGate = useCallback(
-    (options: { displayName: string }) => {
+    async (options: { displayName: string }) => {
       if (!routeRoomId) return;
+      const user = await ensureSignedIn();
       setSession({
         roomId: routeRoomId,
         displayName: options.displayName,
-        participantId: generateParticipantId(),
+        participantId: user?.uid || generateParticipantId(),
         isCreator: false,
       });
     },

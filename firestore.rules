@@ -2,17 +2,32 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner() {
+      return isSignedIn()
+        && request.auth.token.email == 'nexthorizon360@gmail.com';
+    }
+
     function roomExists(roomId) {
       return exists(/databases/$(database)/documents/rooms/$(roomId));
     }
 
-    match /rooms/{roomId} {
-      // Allow reading a specific room by ID, but block listing all rooms at once
-      allow get: if true;
-      allow list: if false;
+    function isInRoom(roomId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/rooms/$(roomId)/participants/$(request.auth.uid));
+    }
 
-      // Allow creating a room with valid initial metadata (no sensitive user data)
-      allow create: if request.resource.data.hostName is string
+    match /rooms/{roomId} {
+      // Owner can list all rooms; signed-in users can look up a specific room by code/link
+      allow list: if isOwner();
+      allow get: if isSignedIn();
+
+      // Any signed-in user can create a room with valid metadata
+      allow create: if isSignedIn()
+        && request.resource.data.hostName is string
         && request.resource.data.hostName.size() > 0
         && request.resource.data.hostName.size() <= 32
         && request.resource.data.hostId is string
@@ -20,19 +35,28 @@ service cloud.firestore {
         && request.resource.data.status == 'active'
         && request.resource.data.createdAt == request.time;
 
-      // Allow updating room playback, mode, counts, activity, or ending status
-      allow update: if resource != null
+      // Only participants in the room (or owner) can update playback, mode, counts, or status
+      allow update: if (isInRoom(roomId) || isOwner())
+        && resource != null
         && request.resource.data.createdAt == resource.data.createdAt
         && request.resource.data.hostId is string;
 
-      // Never delete rooms from the client
+      // Keep room records saved permanently after the room ends
       allow delete: if false;
 
-      // Participants sub-collection (document ID must equal clientId)
+      // Participants sub-collection (document ID matches request.auth.uid)
       match /participants/{participantId} {
-        allow read: if roomExists(roomId);
+        // Owner can read all; signed-in users can read participants only in rooms they are in
+        // (plus their own participant doc to rejoin cleanly)
+        allow read: if isOwner()
+          || (isSignedIn() && participantId == request.auth.uid)
+          || isInRoom(roomId);
 
-        allow create: if roomExists(roomId)
+        // Signed-in users can create their own participant record in an existing room
+        allow create: if isSignedIn()
+          && roomExists(roomId)
+          && participantId == request.auth.uid
+          && request.resource.data.userId == request.auth.uid
           && request.resource.data.clientId == participantId
           && request.resource.data.name is string
           && request.resource.data.name.size() > 0
@@ -43,11 +67,13 @@ service cloud.firestore {
           && request.resource.data.joinCount >= 1
           && request.resource.data.joinedAt == request.time;
 
-        // Only allow updating the matching clientId participant doc; preserve original joinedAt
-        allow update: if roomExists(roomId)
+        // Users can update only their own participant record (e.g. leftAt on leave/disconnect)
+        allow update: if isSignedIn()
+          && roomExists(roomId)
           && resource != null
-          && participantId == resource.data.clientId
+          && participantId == request.auth.uid
           && request.resource.data.clientId == resource.data.clientId
+          && request.resource.data.userId == resource.data.userId
           && request.resource.data.joinedAt == resource.data.joinedAt
           && request.resource.data.name is string
           && request.resource.data.name.size() > 0
@@ -55,26 +81,27 @@ service cloud.firestore {
           && request.resource.data.role in ['host', 'guest']
           && request.resource.data.isOnline is bool;
 
-        // Nobody can delete participants from the client
+        // Keep participant history saved permanently
         allow delete: if false;
       }
 
       // Messages sub-collection (permanent chat history)
       match /messages/{messageId} {
-        allow read: if roomExists(roomId);
+        // Owner can read all chat history; signed-in users can read messages only in rooms they are in
+        allow read: if isOwner() || isInRoom(roomId);
 
-        allow create: if roomExists(roomId)
+        // Signed-in users can create messages only in rooms they are in, with serverTimestamp()
+        allow create: if isInRoom(roomId)
           && request.resource.data.text is string
           && request.resource.data.text.size() > 0
           && request.resource.data.text.size() <= 1000
           && request.resource.data.senderName is string
           && request.resource.data.senderName.size() > 0
           && request.resource.data.senderName.size() <= 32
-          && request.resource.data.senderClientId is string
-          && request.resource.data.senderClientId.size() > 0
+          && request.resource.data.senderId == request.auth.uid
           && request.resource.data.createdAt == request.time;
 
-        // Messages are permanent and cannot be modified or deleted from the client
+        // Nobody can edit or delete anyone's messages
         allow update, delete: if false;
       }
     }

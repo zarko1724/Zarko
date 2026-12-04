@@ -45,10 +45,12 @@ interface YouTubeStageProps {
   ytPlayback: YouTubePlaybackState | null;
   messages: ChatMessage[];
   unreadCount: number;
+  chatError?: string | null;
   isFullscreenChatOpen: boolean;
   onFullscreenChange: (isFs: boolean) => void;
   onToggleFullscreenChat: () => void;
-  onSendMessage: (text: string) => void;
+  onSendMessage: (text: string) => Promise<boolean> | void;
+  onClearChatError?: () => void;
   onSetAdPlaying: (adPlaying: boolean) => Promise<void>;
   onEmitYouTubeAction: (
     action: YouTubeAction,
@@ -170,10 +172,12 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
   ytPlayback,
   messages,
   unreadCount,
+  chatError,
   isFullscreenChatOpen,
   onFullscreenChange,
   onToggleFullscreenChat,
   onSendMessage,
+  onClearChatError,
   onSetAdPlaying,
   onEmitYouTubeAction,
   onDismissToast,
@@ -1565,6 +1569,8 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
                 messages={messages}
                 selfId={participantId}
                 onSendMessage={onSendMessage}
+                chatError={chatError}
+                onClearChatError={onClearChatError}
                 onClose={onToggleFullscreenChat}
               />
             </div>
