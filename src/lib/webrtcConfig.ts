@@ -88,6 +88,9 @@ const KNOWN_VITE_ENV_KEYS = [
   'VITE_TURN_URL',
   'VITE_TURN_USERNAME',
   'VITE_TURN_CREDENTIAL',
+  'TURN_SERVER_URL',
+  'TURN_USERNAME',
+  'TURN_CREDENTIAL',
 ] as const;
 
 function readRuntimeViteEnv(key: string): string {
@@ -117,15 +120,19 @@ function buildStaticTurnServers(): RTCIceServer[] {
     readRuntimeViteEnv('VITE_METERED_TURN_URLS') ||
     readRuntimeViteEnv('VITE_METERED_TURN_URL') ||
     readRuntimeViteEnv('VITE_TURN_URLS') ||
-    readRuntimeViteEnv('VITE_TURN_URL');
+    readRuntimeViteEnv('VITE_TURN_URL') ||
+    readRuntimeViteEnv('TURN_SERVER_URL');
 
   const username =
-    readRuntimeViteEnv('VITE_METERED_TURN_USERNAME') || readRuntimeViteEnv('VITE_TURN_USERNAME');
+    readRuntimeViteEnv('VITE_METERED_TURN_USERNAME') ||
+    readRuntimeViteEnv('VITE_TURN_USERNAME') ||
+    readRuntimeViteEnv('TURN_USERNAME');
   const credential =
     readRuntimeViteEnv('VITE_METERED_TURN_CREDENTIAL') ||
     readRuntimeViteEnv('VITE_METERED_TURN_PASSWORD') ||
     readRuntimeViteEnv('VITE_TURN_CREDENTIAL') ||
-    readRuntimeViteEnv('VITE_TURN_PASSWORD');
+    readRuntimeViteEnv('VITE_TURN_PASSWORD') ||
+    readRuntimeViteEnv('TURN_CREDENTIAL');
 
   const urls = parseTurnUrls(rawUrls);
   if (urls.length === 0) return [];
@@ -139,7 +146,7 @@ function buildStaticTurnServers(): RTCIceServer[] {
 
 export function getViteEnvFlags(): Array<{ name: string; defined: boolean }> {
   const envObj = import.meta.env as unknown as Record<string, unknown>;
-  const dynamicViteKeys = Object.keys(envObj || {}).filter((k) => k.startsWith('VITE_'));
+  const dynamicViteKeys = Object.keys(envObj || {}).filter((k) => k.startsWith('VITE_') || k.startsWith('TURN_'));
   const allKeys = Array.from(new Set([...KNOWN_VITE_ENV_KEYS, ...dynamicViteKeys]));
   return allKeys.map((name) => ({
     name,
