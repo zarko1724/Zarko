@@ -71,9 +71,6 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
         <span className="font-display text-xs sm:text-sm font-bold uppercase tracking-[0.14em] text-[#0D0D0D] whitespace-nowrap shrink-0">
           ZARKO STUDIO
         </span>
-        <span className="font-hindi text-xs sm:text-sm font-normal text-[#0D0D0D]/70 whitespace-nowrap shrink-0">
-          ज़ारको स्टूडियो
-        </span>
       </header>
 
       {/* Main Centered Hero */}
@@ -86,13 +83,9 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
           Less noise. More balance.
         </p>
 
-        <p className="mt-1.5 font-hindi text-xs sm:text-sm font-normal text-[#0D0D0D]/60">
-          ज़ारको स्टूडियो
-        </p>
-
         {/* Primary Action Buttons */}
         {flow === 'idle' && (
-          <div className="mt-11 flex flex-col sm:flex-row items-center justify-center gap-5 w-full sm:w-auto">
+          <div className="mt-9 flex flex-col sm:flex-row items-center justify-center gap-5 w-full sm:w-auto">
             <div className="flex flex-col items-center w-full sm:w-auto">
               <button
                 type="button"
@@ -154,7 +147,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
               type="text"
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
-              placeholder="e.g., Aarav"
+              placeholder="e.g., Prince"
               maxLength={32}
               autoFocus
               className="w-full px-4 py-3.5 rounded-2xl bg-[#0D0D0D]/60 border border-[#CBCFCD]/20 text-sm text-[#CBCFCD] placeholder:text-[#CBCFCD]/40 focus:outline-none focus:border-[#CBCFCD]/70 transition-colors"
@@ -219,7 +212,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
               type="text"
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
-              placeholder="e.g., Priya"
+              placeholder="e.g., Komal"
               maxLength={32}
               className="w-full px-4 py-3.5 rounded-2xl bg-[#0D0D0D]/60 border border-[#CBCFCD]/20 text-sm text-[#CBCFCD] placeholder:text-[#CBCFCD]/40 focus:outline-none focus:border-[#CBCFCD]/70 transition-colors"
             />
