@@ -1,20 +1,27 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Clock,
   LogOut,
   MessageSquare,
+  Power,
   Users,
   X,
 } from 'lucide-react';
 import {
   collection,
+  getDocs,
   onSnapshot,
   orderBy,
   query,
   Timestamp,
 } from 'firebase/firestore';
 import { db, formatFirebaseError, logoutOwner } from '../lib/firebase';
+import {
+  closeAllActiveRoomsByOwner,
+  closeRoomByOwner,
+  countActiveParticipants,
+} from '../lib/roomService';
 
 interface OwnerDashboardProps {
   isOpen: boolean;
@@ -23,12 +30,17 @@ interface OwnerDashboardProps {
   onLoggedOut: () => void;
 }
 
+type RoomFilter = 'all' | 'active' | 'closed';
+
 interface OwnerRoomSummary {
   id: string;
   hostName: string;
-  status: 'active' | 'ended';
+  isActive: boolean;
   createdAt: number | null;
+  lastActivityAt: number | null;
+  closedAt: number | null;
   participantCount: number;
+  activeParticipantCount: number | null;
 }
 
 interface OwnerParticipantRecord {
@@ -48,6 +60,12 @@ interface OwnerChatRecord {
   text: string;
   createdAt: number | null;
 }
+
+type ConfirmAction =
+  | { type: 'single'; room: OwnerRoomSummary }
+  | { type: 'all'; count: number; roomIds: string[] };
+
+const IDLE_AUTO_CLOSE_MS = 30 * 60 * 1000;
 
 function parseMillis(raw: unknown): number | null {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
@@ -90,15 +108,26 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
   onLoggedOut,
 }) => {
   const [rooms, setRooms] = useState<OwnerRoomSummary[]>([]);
+  const [filter, setFilter] = useState<RoomFilter>('all');
   const [roomsLoading, setRoomsLoading] = useState(true);
   const [roomsError, setRoomsError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
-  const [selectedRoom, setSelectedRoom] = useState<OwnerRoomSummary | null>(null);
+  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
   const [participants, setParticipants] = useState<OwnerParticipantRecord[]>([]);
   const [messages, setMessages] = useState<OwnerChatRecord[]>([]);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
+
+  const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
+  const [closingBusy, setClosingBusy] = useState(false);
+  const autoClosingIdsRef = useRef<Set<string>>(new Set());
+
+  const selectedRoom = useMemo(
+    () => (selectedRoomId ? rooms.find((r) => r.id === selectedRoomId) ?? null : null),
+    [rooms, selectedRoomId]
+  );
 
   // Real-time rooms listener (newest first by createdAt)
   useEffect(() => {
@@ -117,17 +146,24 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         const list: OwnerRoomSummary[] = snap.docs
           .map((d) => {
             const raw = d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
-            const status: 'active' | 'ended' =
-              raw.status === 'ended' || raw.active === false ? 'ended' : 'active';
+            // Old rooms without isActive field are treated as active
+            const isActive = raw.isActive !== false;
             return {
               id: d.id,
               hostName: typeof raw.hostName === 'string' && raw.hostName ? raw.hostName : 'Host',
-              status,
+              isActive,
               createdAt: parseMillis(raw.createdAt),
+              lastActivityAt: parseMillis(raw.lastActivityAt),
+              closedAt: parseMillis(raw.closedAt),
               participantCount:
                 typeof raw.participantCount === 'number' && Number.isFinite(raw.participantCount)
                   ? raw.participantCount
                   : 0,
+              activeParticipantCount:
+                typeof raw.activeParticipantCount === 'number' &&
+                Number.isFinite(raw.activeParticipantCount)
+                  ? raw.activeParticipantCount
+                  : null,
             };
           })
           .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
@@ -145,9 +181,44 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     return () => unsub();
   }, [isOpen]);
 
+  // Automatically close any room with no online participants for more than 30 minutes
+  useEffect(() => {
+    if (!isOpen || rooms.length === 0) return;
+
+    const checkAndAutoCloseIdleRooms = async () => {
+      const now = Date.now();
+      for (const room of rooms) {
+        if (!room.isActive) continue;
+        if (autoClosingIdsRef.current.has(room.id)) continue;
+
+        const referenceMs = room.lastActivityAt ?? room.createdAt;
+        if (!referenceMs || now - referenceMs <= IDLE_AUTO_CLOSE_MS) continue;
+        if (room.activeParticipantCount !== null && room.activeParticipantCount > 0) continue;
+
+        autoClosingIdsRef.current.add(room.id);
+        try {
+          const pSnap = await getDocs(collection(db, 'rooms', room.id, 'participants'));
+          const activeNow = countActiveParticipants(pSnap.docs);
+          if (activeNow === 0) {
+            await closeRoomByOwner(room.id);
+          }
+        } catch {
+          autoClosingIdsRef.current.delete(room.id);
+        }
+      }
+    };
+
+    void checkAndAutoCloseIdleRooms();
+    const timer = setInterval(() => {
+      void checkAndAutoCloseIdleRooms();
+    }, 60_000);
+
+    return () => clearInterval(timer);
+  }, [isOpen, rooms]);
+
   // Real-time participants + messages listeners for selected room (chronological order)
   useEffect(() => {
-    if (!isOpen || !selectedRoom) {
+    if (!isOpen || !selectedRoomId) {
       setParticipants([]);
       setMessages([]);
       setDetailError(null);
@@ -166,7 +237,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     };
 
     const participantsQuery = query(
-      collection(db, 'rooms', selectedRoom.id, 'participants'),
+      collection(db, 'rooms', selectedRoomId, 'participants'),
       orderBy('joinedAt', 'asc')
     );
 
@@ -205,7 +276,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     );
 
     const messagesQuery = query(
-      collection(db, 'rooms', selectedRoom.id, 'messages'),
+      collection(db, 'rooms', selectedRoomId, 'messages'),
       orderBy('createdAt', 'asc')
     );
 
@@ -246,15 +317,44 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       unsubParticipants();
       unsubMessages();
     };
-  }, [isOpen, selectedRoom?.id]);
+  }, [isOpen, selectedRoomId]);
+
+  const activeRooms = useMemo(() => rooms.filter((r) => r.isActive), [rooms]);
+  const closedRooms = useMemo(() => rooms.filter((r) => !r.isActive), [rooms]);
+  const filteredRooms = useMemo(() => {
+    if (filter === 'active') return activeRooms;
+    if (filter === 'closed') return closedRooms;
+    return rooms;
+  }, [filter, rooms, activeRooms, closedRooms]);
 
   if (!isOpen) return null;
+
+  const handleConfirmClose = async () => {
+    if (!confirmAction || closingBusy) return;
+    setClosingBusy(true);
+    setActionError(null);
+    try {
+      if (confirmAction.type === 'single') {
+        await closeRoomByOwner(confirmAction.room.id);
+      } else {
+        await closeAllActiveRoomsByOwner(confirmAction.roomIds);
+      }
+      setConfirmAction(null);
+    } catch (err) {
+      console.error('[Zarko Studio Owner Dashboard Error] Failed to close room(s):', err);
+      setActionError(formatFirebaseError(err, 'Unable to close room(s).'));
+      setConfirmAction(null);
+    } finally {
+      setClosingBusy(false);
+    }
+  };
 
   const handleLogout = async () => {
     setLoggingOut(true);
     try {
       await logoutOwner();
-      setSelectedRoom(null);
+      setSelectedRoomId(null);
+      setConfirmAction(null);
       onLoggedOut();
     } finally {
       setLoggingOut(false);
@@ -274,7 +374,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           {selectedRoom ? (
             <button
               type="button"
-              onClick={() => setSelectedRoom(null)}
+              onClick={() => setSelectedRoomId(null)}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#0D0D0D] text-[#CBCFCD] text-xs font-medium hover:bg-[#0D0D0D]/85 transition-colors shrink-0"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
@@ -316,15 +416,82 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
 
       {/* Content */}
       <main className="flex-1 min-h-0 w-full max-w-6xl mx-auto px-4 sm:px-8 py-5 overflow-y-auto">
+        {actionError && (
+          <div className="mb-4 rounded-2xl glossy-surface border border-[#F2644E]/60 px-4 py-3 flex items-center justify-between gap-2 text-xs text-[#F2644E]">
+            <span>{actionError}</span>
+            <button
+              type="button"
+              onClick={() => setActionError(null)}
+              aria-label="Dismiss error"
+              className="p-1 rounded hover:bg-[#CBCFCD]/10 text-[#CBCFCD]"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {!selectedRoom ? (
           <div className="space-y-4 pb-10">
-            <div className="flex items-center justify-between">
-              <h2 className="font-display text-xs sm:text-sm font-bold uppercase tracking-wider text-[#0D0D0D]/80">
-                All Rooms ({rooms.length})
-              </h2>
-              <span className="text-xs font-light text-[#0D0D0D]/60">
-                Newest first · Live updates
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              {/* Filter Tabs: All, Active, Closed */}
+              <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="Filter rooms">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={filter === 'all'}
+                  onClick={() => setFilter('all')}
+                  className={`px-3.5 py-1.5 rounded-full border text-xs font-medium transition-colors ${
+                    filter === 'all'
+                      ? 'bg-[#0D0D0D] border-[#0D0D0D] text-[#CBCFCD]'
+                      : 'bg-transparent border-[#0D0D0D]/30 text-[#0D0D0D]/80 hover:bg-[#0D0D0D]/5'
+                  }`}
+                >
+                  All ({rooms.length})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={filter === 'active'}
+                  onClick={() => setFilter('active')}
+                  className={`px-3.5 py-1.5 rounded-full border text-xs font-medium transition-colors ${
+                    filter === 'active'
+                      ? 'bg-[#0D0D0D] border-[#0D0D0D] text-[#CBCFCD]'
+                      : 'bg-transparent border-[#0D0D0D]/30 text-[#0D0D0D]/80 hover:bg-[#0D0D0D]/5'
+                  }`}
+                >
+                  Active ({activeRooms.length})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={filter === 'closed'}
+                  onClick={() => setFilter('closed')}
+                  className={`px-3.5 py-1.5 rounded-full border text-xs font-medium transition-colors ${
+                    filter === 'closed'
+                      ? 'bg-[#0D0D0D] border-[#0D0D0D] text-[#CBCFCD]'
+                      : 'bg-transparent border-[#0D0D0D]/30 text-[#0D0D0D]/80 hover:bg-[#0D0D0D]/5'
+                  }`}
+                >
+                  Closed ({closedRooms.length})
+                </button>
+              </div>
+
+              {/* Close all active rooms */}
+              <button
+                type="button"
+                disabled={activeRooms.length === 0 || closingBusy}
+                onClick={() =>
+                  setConfirmAction({
+                    type: 'all',
+                    count: activeRooms.length,
+                    roomIds: activeRooms.map((r) => r.id),
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-[#0D0D0D] hover:bg-[#0D0D0D]/85 border border-[#F2644E]/45 text-xs font-medium text-[#CBCFCD] transition-colors disabled:opacity-40 disabled:cursor-not-allowed min-h-[34px]"
+              >
+                <Power className="w-3.5 h-3.5 text-[#F2644E]" />
+                <span>Close all active rooms</span>
+              </button>
             </div>
 
             {roomsError && (
@@ -337,54 +504,79 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
               <div className="rounded-3xl glossy-surface border border-[#0D0D0D]/40 p-8 text-center text-sm text-[#CBCFCD]/75">
                 Loading rooms...
               </div>
-            ) : rooms.length === 0 ? (
+            ) : filteredRooms.length === 0 ? (
               <div className="rounded-3xl glossy-surface border border-[#0D0D0D]/40 p-8 text-center text-sm text-[#CBCFCD]/75">
-                No rooms recorded yet.
+                {filter === 'all'
+                  ? 'No rooms recorded yet.'
+                  : filter === 'active'
+                    ? 'No active rooms right now.'
+                    : 'No closed rooms yet.'}
               </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-                {rooms.map((room) => (
-                  <button
+                {filteredRooms.map((room) => (
+                  <div
                     key={room.id}
-                    type="button"
-                    onClick={() => setSelectedRoom(room)}
-                    className="text-left rounded-2xl glossy-surface border border-[#0D0D0D]/40 hover:border-[#F2644E]/60 p-5 text-[#CBCFCD] transition-all flex flex-col gap-3"
+                    className="rounded-2xl glossy-surface border border-[#0D0D0D]/40 hover:border-[#F2644E]/60 p-5 text-[#CBCFCD] transition-all flex flex-col justify-between gap-3"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono-tabular text-sm font-bold tracking-wider text-[#CBCFCD]">
-                        {room.id}
-                      </span>
-                      <span
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border ${
-                          room.status === 'active'
-                            ? 'bg-[#0D0D0D] border-[#F2644E]/50 text-[#CBCFCD]'
-                            : 'bg-[#0D0D0D]/40 border-[#CBCFCD]/15 text-[#CBCFCD]/65'
-                        }`}
-                      >
+                    <button
+                      type="button"
+                      onClick={() => setSelectedRoomId(room.id)}
+                      className="text-left flex flex-col gap-3 w-full"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono-tabular text-sm font-bold tracking-wider text-[#CBCFCD]">
+                          {room.id}
+                        </span>
                         <span
-                          className={`w-1.5 h-1.5 rounded-full ${
-                            room.status === 'active' ? 'coral-glow-dot' : 'bg-[#CBCFCD]/40'
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border ${
+                            room.isActive
+                              ? 'bg-[#0D0D0D] border-[#F2644E]/50 text-[#CBCFCD]'
+                              : 'bg-[#0D0D0D]/40 border-[#CBCFCD]/15 text-[#CBCFCD]/65'
                           }`}
-                        />
-                        {room.status === 'active' ? 'Active' : 'Ended'}
-                      </span>
-                    </div>
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              room.isActive ? 'coral-glow-dot' : 'bg-[#CBCFCD]/40'
+                            }`}
+                          />
+                          {room.isActive ? 'Active' : 'Closed'}
+                        </span>
+                      </div>
 
-                    <div className="text-xs text-[#CBCFCD]/85 truncate">
-                      Host: <span className="font-medium text-[#CBCFCD]">{room.hostName}</span>
-                    </div>
+                      <div className="text-xs text-[#CBCFCD]/85 truncate">
+                        Host: <span className="font-medium text-[#CBCFCD]">{room.hostName}</span>
+                      </div>
 
-                    <div className="pt-2 border-t border-[#CBCFCD]/10 flex items-center justify-between gap-2 text-[11px] text-[#CBCFCD]/65">
-                      <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
-                        <Clock className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">{formatDateTime(room.createdAt)}</span>
-                      </span>
-                      <span className="inline-flex items-center gap-1 font-mono-tabular shrink-0 text-[#CBCFCD]/90">
-                        <Users className="w-3.5 h-3.5" />
-                        {room.participantCount}
-                      </span>
-                    </div>
-                  </button>
+                      <div className="pt-2 border-t border-[#CBCFCD]/10 flex items-center justify-between gap-2 text-[11px] text-[#CBCFCD]/65">
+                        <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                          <Clock className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">{formatDateTime(room.createdAt)}</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1 font-mono-tabular shrink-0 text-[#CBCFCD]/90">
+                          <Users className="w-3.5 h-3.5" />
+                          {room.participantCount}
+                        </span>
+                      </div>
+                    </button>
+
+                    {room.isActive ? (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmAction({ type: 'single', room })}
+                        className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-full bg-[#0D0D0D]/80 hover:bg-[#0D0D0D] border border-[#F2644E]/40 text-xs font-medium text-[#CBCFCD] transition-colors"
+                      >
+                        <Power className="w-3.5 h-3.5 text-[#F2644E]" />
+                        <span>Close room</span>
+                      </button>
+                    ) : (
+                      room.closedAt && (
+                        <div className="text-[10px] font-mono-tabular text-[#CBCFCD]/55 truncate">
+                          Closed: {formatDateTime(room.closedAt)}
+                        </div>
+                      )
+                    )}
+                  </div>
                 ))}
               </div>
             )}
@@ -400,14 +592,34 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
             {/* Selected room summary bar */}
             <div className="rounded-2xl glossy-surface border border-[#0D0D0D]/40 p-4 sm:p-5 text-[#CBCFCD] flex flex-wrap items-center justify-between gap-3">
               <div>
-                <p className="text-xs text-[#CBCFCD]/65">
-                  Created {formatDateTime(selectedRoom.createdAt)}
-                </p>
-                <p className="mt-0.5 text-sm font-medium text-[#CBCFCD]">
-                  Host: {selectedRoom.hostName} · Status: {selectedRoom.status}
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border ${
+                      selectedRoom.isActive
+                        ? 'bg-[#0D0D0D] border-[#F2644E]/50 text-[#CBCFCD]'
+                        : 'bg-[#0D0D0D]/40 border-[#CBCFCD]/15 text-[#CBCFCD]/65'
+                    }`}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        selectedRoom.isActive ? 'coral-glow-dot' : 'bg-[#CBCFCD]/40'
+                      }`}
+                    />
+                    {selectedRoom.isActive ? 'Active' : 'Closed'}
+                  </span>
+                  <p className="text-xs text-[#CBCFCD]/65">
+                    Created {formatDateTime(selectedRoom.createdAt)}
+                  </p>
+                </div>
+                <p className="mt-1.5 text-sm font-medium text-[#CBCFCD]">
+                  Host: {selectedRoom.hostName}
+                  {!selectedRoom.isActive && selectedRoom.closedAt
+                    ? ` · Closed ${formatDateTime(selectedRoom.closedAt)}`
+                    : ''}
                 </p>
               </div>
-              <div className="flex items-center gap-4 text-xs font-mono-tabular text-[#CBCFCD]/85">
+
+              <div className="flex flex-wrap items-center gap-3 text-xs font-mono-tabular text-[#CBCFCD]/85">
                 <span className="inline-flex items-center gap-1.5">
                   <Users className="w-3.5 h-3.5" />
                   {participants.length} participants
@@ -416,6 +628,16 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                   <MessageSquare className="w-3.5 h-3.5" />
                   {messages.length} messages
                 </span>
+                {selectedRoom.isActive && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmAction({ type: 'single', room: selectedRoom })}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#0D0D0D] hover:bg-[#0D0D0D]/85 border border-[#F2644E]/45 text-xs font-sans font-medium text-[#CBCFCD] transition-colors"
+                  >
+                    <Power className="w-3.5 h-3.5 text-[#F2644E]" />
+                    <span>Close room</span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -519,6 +741,54 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           </div>
         )}
       </main>
+
+      {/* Confirm Close Room / Close All Modal */}
+      {confirmAction && (
+        <div
+          className="fixed inset-0 z-50 bg-[#0D0D0D]/75 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-close-title"
+        >
+          <div className="w-full max-w-md rounded-3xl glossy-surface border border-[#CBCFCD]/20 p-6 sm:p-7 text-[#CBCFCD] shadow-2xl space-y-4">
+            <h2
+              id="confirm-close-title"
+              className="font-display text-sm sm:text-base font-bold uppercase tracking-wide text-[#CBCFCD]"
+            >
+              {confirmAction.type === 'single'
+                ? `Close Room ${confirmAction.room.id}?`
+                : `Close All ${confirmAction.count} Active Rooms?`}
+            </h2>
+            <p className="text-xs sm:text-sm font-light leading-relaxed text-[#CBCFCD]/80">
+              {confirmAction.type === 'single'
+                ? `Participants still inside room ${confirmAction.room.id} will see "This room has been closed" and return to the main page, and online participants will be marked as left. Room data and chat history will remain saved.`
+                : `All ${confirmAction.count} active rooms will be closed, anyone inside will be disconnected and sent back to the main page, and online participants will be marked as left. Room data and chat history will remain saved.`}
+            </p>
+            <div className="pt-2 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={closingBusy}
+                onClick={() => setConfirmAction(null)}
+                className="px-4 py-2.5 rounded-full border border-[#CBCFCD]/25 hover:bg-[#CBCFCD]/10 text-xs font-medium text-[#CBCFCD] transition-colors disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={closingBusy}
+                onClick={() => void handleConfirmClose()}
+                className="px-5 py-2.5 rounded-full bg-[#0D0D0D] hover:bg-[#0D0D0D]/85 border border-[#F2644E]/55 text-xs font-medium text-[#CBCFCD] transition-colors disabled:opacity-50"
+              >
+                {closingBusy
+                  ? 'Closing...'
+                  : confirmAction.type === 'single'
+                    ? 'Close room'
+                    : 'Close all active rooms'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

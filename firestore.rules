@@ -15,9 +15,29 @@ service cloud.firestore {
       return exists(/databases/$(database)/documents/rooms/$(roomId));
     }
 
+    function roomIsOpen(roomId) {
+      let roomData = get(/databases/$(database)/documents/rooms/$(roomId)).data;
+      return !('isActive' in roomData) || roomData.isActive != false;
+    }
+
     function isInRoom(roomId) {
       return isSignedIn()
         && exists(/databases/$(database)/documents/rooms/$(roomId)/participants/$(request.auth.uid));
+    }
+
+    function isClosingRoom() {
+      return ('isActive' in request.resource.data && request.resource.data.isActive == false)
+        || ('closedAt' in request.resource.data && request.resource.data.closedAt != null);
+    }
+
+    function preservesCloseFields() {
+      return (
+        (!('isActive' in resource.data) && !('isActive' in request.resource.data))
+        || (('isActive' in resource.data) && request.resource.data.isActive == resource.data.isActive)
+      ) && (
+        (!('closedAt' in resource.data) && !('closedAt' in request.resource.data))
+        || (('closedAt' in resource.data) && request.resource.data.closedAt == resource.data.closedAt)
+      );
     }
 
     match /rooms/{roomId} {
@@ -25,7 +45,7 @@ service cloud.firestore {
       allow list: if isOwner();
       allow get: if isSignedIn();
 
-      // Any signed-in user can create a room with valid metadata
+      // Any signed-in user can create an active room with valid metadata
       allow create: if isSignedIn()
         && request.resource.data.hostName is string
         && request.resource.data.hostName.size() > 0
@@ -33,15 +53,24 @@ service cloud.firestore {
         && request.resource.data.hostId is string
         && request.resource.data.hostId.size() > 0
         && request.resource.data.status == 'active'
+        && (!('isActive' in request.resource.data) || request.resource.data.isActive == true)
+        && (!('closedAt' in request.resource.data) || request.resource.data.closedAt == null)
         && request.resource.data.createdAt == request.time;
 
-      // Only participants in the room (or owner) can update playback, mode, counts, or status
-      allow update: if (isInRoom(roomId) || isOwner())
-        && resource != null
-        && request.resource.data.createdAt == resource.data.createdAt
-        && request.resource.data.hostId is string;
+      // Only the owner can close rooms (set isActive = false / closedAt);
+      // participants inside an open room can update playback, mode, or activity without closing it
+      allow update: if isOwner()
+        || (
+          isInRoom(roomId)
+          && resource != null
+          && (!('isActive' in resource.data) || resource.data.isActive != false)
+          && !isClosingRoom()
+          && preservesCloseFields()
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.hostId is string
+        );
 
-      // Keep room records saved permanently after the room ends
+      // Keep room records saved permanently even after closing
       allow delete: if false;
 
       // Participants sub-collection (document ID matches request.auth.uid)
@@ -52,9 +81,10 @@ service cloud.firestore {
           || (isSignedIn() && participantId == request.auth.uid)
           || isInRoom(roomId);
 
-        // Signed-in users can create their own participant record in an existing room
+        // Signed-in users can create their own participant record only in an open room
         allow create: if isSignedIn()
           && roomExists(roomId)
+          && roomIsOpen(roomId)
           && participantId == request.auth.uid
           && request.resource.data.userId == request.auth.uid
           && request.resource.data.clientId == participantId
@@ -67,11 +97,19 @@ service cloud.firestore {
           && request.resource.data.joinCount >= 1
           && request.resource.data.joinedAt == request.time;
 
-        // Users can update only their own participant record (e.g. leftAt on leave/disconnect)
-        allow update: if isSignedIn()
+        // Owner can mark any online participant as left when closing a room;
+        // users can update their own participant record while room is open (or mark themselves offline)
+        allow update: if (
+          isOwner()
+          && roomExists(roomId)
+          && resource != null
+          && (!('joinedAt' in resource.data) || request.resource.data.joinedAt == resource.data.joinedAt)
+        ) || (
+          isSignedIn()
           && roomExists(roomId)
           && resource != null
           && participantId == request.auth.uid
+          && (roomIsOpen(roomId) || request.resource.data.isOnline == false)
           && request.resource.data.clientId == resource.data.clientId
           && request.resource.data.userId == resource.data.userId
           && request.resource.data.joinedAt == resource.data.joinedAt
@@ -79,7 +117,8 @@ service cloud.firestore {
           && request.resource.data.name.size() > 0
           && request.resource.data.name.size() <= 32
           && request.resource.data.role in ['host', 'guest']
-          && request.resource.data.isOnline is bool;
+          && request.resource.data.isOnline is bool
+        );
 
         // Keep participant history saved permanently
         allow delete: if false;
@@ -90,8 +129,9 @@ service cloud.firestore {
         // Owner can read all chat history; signed-in users can read messages only in rooms they are in
         allow read: if isOwner() || isInRoom(roomId);
 
-        // Signed-in users can create messages only in rooms they are in, with serverTimestamp()
+        // Signed-in users can create messages only in open rooms they are in, with serverTimestamp()
         allow create: if isInRoom(roomId)
+          && roomIsOpen(roomId)
           && request.resource.data.text is string
           && request.resource.data.text.size() > 0
           && request.resource.data.text.size() <= 1000

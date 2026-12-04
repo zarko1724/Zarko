@@ -92,6 +92,8 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
     } catch (err) {
       if (err instanceof Error && err.message === 'Room not found') {
         setError('Room not found. Check the room code and try again.');
+      } else if (err instanceof Error && err.message === 'This room has been closed') {
+        setError('This room has been closed.');
       } else if (err instanceof Error && err.message === 'Room has ended') {
         setError('This room has ended.');
       } else if (err instanceof Error && err.message === 'Room is full') {

@@ -228,6 +228,7 @@ export function useWatchParty({
   isChatVisible,
 }: UseWatchPartyOptions) {
   const [joinError, setJoinError] = useState<string | null>(null);
+  const [roomClosed, setRoomClosed] = useState(false);
   const [roomState, setRoomState] = useState<RoomState | null>(null);
   const [unreadCount, setUnreadCount] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
@@ -263,6 +264,7 @@ export function useWatchParty({
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const cleanedUpRef = useRef(false);
   const leftExplicitlyRef = useRef(false);
+  const roomClosedRef = useRef(false);
   const joinedSuccessfullyRef = useRef(false);
   const localFileInfoRef = useRef<ParticipantFileInfo | null>(null);
   const localAdPlayingRef = useRef<boolean>(false);
@@ -331,6 +333,8 @@ export function useWatchParty({
     let cancelled = false;
     cleanedUpRef.current = false;
     leftExplicitlyRef.current = false;
+    roomClosedRef.current = false;
+    setRoomClosed(false);
     joinedSuccessfullyRef.current = false;
     seenMessageIdsRef.current.clear();
     seenUpdateIdsRef.current.clear();
@@ -350,7 +354,7 @@ export function useWatchParty({
     const roomDocRef = doc(db, 'rooms', roomId);
 
     const markParticipantLeftBestEffort = (useKeepaliveFetch = false) => {
-      if (!joinedSuccessfullyRef.current) return;
+      if (!joinedSuccessfullyRef.current || roomClosedRef.current) return;
       updateDoc(participantDocRef, {
         isOnline: false,
         leftAt: serverTimestamp(),
@@ -374,7 +378,7 @@ export function useWatchParty({
           // ignore
         }
       });
-      if (!leftExplicitlyRef.current) {
+      if (!leftExplicitlyRef.current && !roomClosedRef.current) {
         markParticipantLeftBestEffort(true);
       }
     };
@@ -413,8 +417,11 @@ export function useWatchParty({
       }
 
       const initialRoomData = roomSnap.data();
-      if (initialRoomData.status === 'ended' || initialRoomData.active === false) {
-        setJoinError('This room has ended.');
+      // Treat old rooms without isActive as active; only explicit isActive === false is closed
+      if (initialRoomData.isActive === false) {
+        roomClosedRef.current = true;
+        setRoomClosed(true);
+        setJoinError('This room has been closed');
         return;
       }
 
@@ -454,7 +461,7 @@ export function useWatchParty({
       const role: ParticipantRole = amHost ? 'host' : 'guest';
       const initialMode: WatchMode = initialRoomData.mode === 'youtube' ? 'youtube' : 'file';
       const initialStatus: RoomStatus =
-        initialRoomData.status === 'ended' ? 'ended' : 'active';
+        initialRoomData.isActive === false ? 'ended' : 'active';
       const initialPlayback = parsePlayback(initialRoomData.playback);
       const initialYtPlayback = parseYouTubePlayback(initialRoomData.ytPlayback);
 
@@ -647,8 +654,10 @@ export function useWatchParty({
             return;
           }
           const rawRoom = snap.data({ serverTimestamps: 'estimate' });
-          if (rawRoom?.status === 'ended' || rawRoom?.active === false) {
-            setJoinError('This room has ended.');
+          if (rawRoom?.isActive === false) {
+            roomClosedRef.current = true;
+            setRoomClosed(true);
+            setJoinError('This room has been closed');
             return;
           }
           setConnectionStatus(navigator.onLine ? 'connected' : 'reconnecting');
@@ -1152,7 +1161,7 @@ export function useWatchParty({
   );
 
   const leaveRoom = useCallback(async () => {
-    if (leftExplicitlyRef.current) return;
+    if (leftExplicitlyRef.current || roomClosedRef.current) return;
     leftExplicitlyRef.current = true;
     const roomDocRef = doc(db, 'rooms', roomId);
     const participantDocRef = doc(db, 'rooms', roomId, 'participants', participantId);
@@ -1169,20 +1178,10 @@ export function useWatchParty({
       const participantsSnap = await getDocs(collection(db, 'rooms', roomId, 'participants'));
       const remainingOnlineCount = countActiveParticipants(participantsSnap.docs, participantId);
 
-      if (remainingOnlineCount === 0) {
-        await updateDoc(roomDocRef, {
-          status: 'ended',
-          endedAt: serverTimestamp(),
-          lastActivityAt: serverTimestamp(),
-          activeParticipantCount: 0,
-          active: false,
-        });
-      } else {
-        await updateDoc(roomDocRef, {
-          activeParticipantCount: remainingOnlineCount,
-          lastActivityAt: serverTimestamp(),
-        });
-      }
+      await updateDoc(roomDocRef, {
+        activeParticipantCount: remainingOnlineCount,
+        lastActivityAt: serverTimestamp(),
+      });
     } catch (err) {
       console.error('[Zarko Studio Room Error] Failed during room leave cleanup:', err);
     }
@@ -1223,6 +1222,7 @@ export function useWatchParty({
     isHost: Boolean(me?.isHost || roomState?.hostId === participantId),
     mode: roomState?.mode ?? 'file',
     joinError,
+    roomClosed,
     roomState,
     participants,
     me,

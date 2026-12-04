@@ -88,8 +88,8 @@ export default function App() {
         if (cancelled) return;
         if (!res.exists) {
           setRoomCheckError('Room not found');
-        } else if (res.ended || !res.active) {
-          setRoomCheckError('Room has ended');
+        } else if (res.closed || !res.active) {
+          setRoomCheckError('This room has been closed');
         } else if (res.isFull) {
           setRoomCheckError('Room is full');
         }
@@ -137,8 +137,8 @@ export default function App() {
       if (!check.exists) {
         throw new Error('Room not found');
       }
-      if (check.ended || !check.active) {
-        throw new Error('Room has ended');
+      if (check.closed || !check.active) {
+        throw new Error('This room has been closed');
       }
       if (check.isFull) {
         throw new Error('Room is full');
@@ -223,20 +223,24 @@ export default function App() {
               <h1 className="font-display text-xl sm:text-2xl font-extrabold uppercase tracking-tight text-[#CBCFCD]">
                 {roomCheckError === 'Room not found'
                   ? 'ROOM NOT FOUND'
-                  : roomCheckError === 'Room has ended'
-                    ? 'ROOM ENDED'
-                    : roomCheckError === 'Room is full'
-                      ? 'ROOM IS FULL'
-                      : 'UNABLE TO JOIN'}
+                  : roomCheckError === 'This room has been closed'
+                    ? 'ROOM CLOSED'
+                    : roomCheckError === 'Room has ended'
+                      ? 'ROOM ENDED'
+                      : roomCheckError === 'Room is full'
+                        ? 'ROOM IS FULL'
+                        : 'UNABLE TO JOIN'}
               </h1>
               <p className="mt-3 text-sm font-light text-[#CBCFCD]/80">
                 {roomCheckError === 'Room not found'
                   ? `Room "${routeRoomId}" does not exist.`
-                  : roomCheckError === 'Room has ended'
-                    ? `Room "${routeRoomId}" has ended.`
-                    : roomCheckError === 'Room is full'
-                      ? 'Room is full. Please ask the host or try another room.'
-                      : roomCheckError}
+                  : roomCheckError === 'This room has been closed'
+                    ? 'This room has been closed'
+                    : roomCheckError === 'Room has ended'
+                      ? `Room "${routeRoomId}" has ended.`
+                      : roomCheckError === 'Room is full'
+                        ? 'Room is full. Please ask the host or try another room.'
+                        : roomCheckError}
               </p>
               <div className="mt-6 flex flex-col items-center">
                 <button

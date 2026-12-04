@@ -36,6 +36,7 @@ export const RoomPage: React.FC<RoomPageProps> = ({
     selfId,
     mode,
     joinError,
+    roomClosed,
     roomState,
     participants,
     partnerOnline,
@@ -100,36 +101,52 @@ export const RoomPage: React.FC<RoomPageProps> = ({
     }
   }, []);
 
+  // When closed while inside the room, exit fullscreen, show message, and redirect to main page
+  useEffect(() => {
+    if (!roomClosed) return;
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+    }
+    const timer = setTimeout(() => {
+      onLeave();
+    }, 2200);
+    return () => clearTimeout(timer);
+  }, [roomClosed, onLeave]);
+
   const handleLeave = () => {
     void leaveRoom();
     onLeave();
   };
 
-  if (joinError) {
+  if (joinError || roomClosed) {
+    const isClosedState = roomClosed || joinError === 'This room has been closed';
     return (
       <div className="h-dvh w-full matte-canvas text-[#0D0D0D] flex flex-col justify-between p-5 sm:p-8">
         <header className="w-full max-w-4xl mx-auto flex items-center justify-between">
           <span className="font-display text-xs sm:text-sm font-extrabold uppercase tracking-[0.12em] text-[#0D0D0D]">
             ZARKO STUDIO
           </span>
-          <span className="font-hindi text-xs text-[#0D0D0D]/65">ज़ारको स्टूडियो</span>
         </header>
 
         <main className="w-full max-w-md mx-auto my-auto text-center">
           <div className="rounded-3xl glossy-surface border border-[#0D0D0D]/40 p-7 sm:p-8 text-[#CBCFCD]">
             <h1 className="font-display text-xl sm:text-2xl font-extrabold uppercase tracking-tight">
-              {joinError === 'Room not found.'
-                ? 'ROOM NOT FOUND'
-                : joinError === 'This room has ended.'
-                  ? 'ROOM ENDED'
-                  : joinError === 'Room is full'
-                    ? 'ROOM IS FULL'
-                    : 'UNABLE TO JOIN'}
+              {isClosedState
+                ? 'ROOM CLOSED'
+                : joinError === 'Room not found.'
+                  ? 'ROOM NOT FOUND'
+                  : joinError === 'This room has ended.'
+                    ? 'ROOM ENDED'
+                    : joinError === 'Room is full'
+                      ? 'ROOM IS FULL'
+                      : 'UNABLE TO JOIN'}
             </h1>
             <p className="mt-3 text-sm font-light text-[#CBCFCD]/80">
-              {joinError === 'Room is full'
-                ? 'Room is full. Please ask the host or try another room.'
-                : joinError}
+              {isClosedState
+                ? 'This room has been closed'
+                : joinError === 'Room is full'
+                  ? 'Room is full. Please ask the host or try another room.'
+                  : joinError}
             </p>
             <div className="mt-6 flex flex-col items-center">
               <button
@@ -144,9 +161,7 @@ export const RoomPage: React.FC<RoomPageProps> = ({
           </div>
         </main>
 
-        <footer className="text-center font-hindi text-xs text-[#0D0D0D]/55">
-          ज़ारको स्टूडियो
-        </footer>
+        <div className="h-4" aria-hidden="true" />
       </div>
     );
   }

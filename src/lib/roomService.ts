@@ -6,6 +6,7 @@ import {
   serverTimestamp,
   setDoc,
   Timestamp,
+  writeBatch,
 } from 'firebase/firestore';
 import { db, ensureSignedIn } from './firebase';
 
@@ -156,6 +157,8 @@ export async function createFirestoreRoom(
     hostUid: user?.uid || null,
     createdAt: serverTimestamp(),
     lastActivityAt: serverTimestamp(),
+    closedAt: null,
+    isActive: true,
     participantCount: 0,
     activeParticipantCount: 0,
     status: 'active',
@@ -198,6 +201,7 @@ export async function checkRoomExists(
   exists: boolean;
   active: boolean;
   ended: boolean;
+  closed: boolean;
   isFull: boolean;
   maxParticipants: number;
   hostId?: string;
@@ -209,6 +213,7 @@ export async function checkRoomExists(
       exists: false,
       active: false,
       ended: false,
+      closed: false,
       isFull: false,
       maxParticipants: MAX_ROOM_PARTICIPANTS,
     };
@@ -220,13 +225,15 @@ export async function checkRoomExists(
       exists: false,
       active: false,
       ended: false,
+      closed: false,
       isFull: false,
       maxParticipants: MAX_ROOM_PARTICIPANTS,
     };
   }
   const data = snap.data();
-  const ended = data.status === 'ended' || data.active === false;
-  const active = !ended;
+  // Rooms without isActive are treated as active; only isActive === false means closed
+  const closed = data.isActive === false;
+  const active = !closed;
   const maxParticipants =
     typeof data.maxParticipants === 'number' && data.maxParticipants > 0
       ? data.maxParticipants
@@ -251,10 +258,53 @@ export async function checkRoomExists(
   return {
     exists: true,
     active,
-    ended,
+    ended: closed,
+    closed,
     isFull,
     maxParticipants,
     hostId: typeof data.hostId === 'string' ? data.hostId : undefined,
     hostName: typeof data.hostName === 'string' ? data.hostName : undefined,
   };
+}
+
+export async function closeRoomByOwner(roomId: string): Promise<void> {
+  const participantsSnap = await getDocs(collection(db, 'rooms', roomId, 'participants'));
+  const roomRef = doc(db, 'rooms', roomId);
+  const participantsToMarkLeft = participantsSnap.docs.filter((d) => {
+    const data = d.data();
+    return data.isOnline !== false || data.leftAt == null;
+  });
+
+  const chunkSize = 400;
+  for (let i = 0; i < Math.max(1, participantsToMarkLeft.length); i += chunkSize) {
+    const batch = writeBatch(db);
+    if (i === 0) {
+      batch.update(roomRef, {
+        isActive: false,
+        closedAt: serverTimestamp(),
+        active: false,
+        status: 'ended',
+        endedAt: serverTimestamp(),
+        activeParticipantCount: 0,
+        lastActivityAt: serverTimestamp(),
+      });
+    }
+    const chunk = participantsToMarkLeft.slice(i, i + chunkSize);
+    for (const pDoc of chunk) {
+      batch.update(pDoc.ref, {
+        isOnline: false,
+        leftAt: serverTimestamp(),
+        lastSeenAt: serverTimestamp(),
+        lastSeen: serverTimestamp(),
+        adPlaying: false,
+      });
+    }
+    await batch.commit();
+  }
+}
+
+export async function closeAllActiveRoomsByOwner(roomIds: string[]): Promise<void> {
+  for (const roomId of roomIds) {
+    await closeRoomByOwner(roomId);
+  }
 }
