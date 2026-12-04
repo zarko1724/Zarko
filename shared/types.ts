@@ -24,6 +24,7 @@ export interface PlaybackState {
   updatedByName: string;
   action: PlaybackAction;
   actionId: string;
+  seq: number;
   pausedForBuffer?: boolean;
 }
 

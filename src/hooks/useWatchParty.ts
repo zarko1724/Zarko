@@ -95,6 +95,7 @@ function parsePlayback(raw: unknown): PlaybackState {
     updatedByName: typeof data.updatedByName === 'string' ? data.updatedByName : 'Partner',
     action: (typeof data.action === 'string' ? data.action : 'init') as PlaybackAction,
     actionId: typeof data.actionId === 'string' ? data.actionId : 'init',
+    seq: typeof data.seq === 'number' && Number.isFinite(data.seq) ? data.seq : 0,
     pausedForBuffer: Boolean(data.pausedForBuffer),
   };
 }
@@ -124,6 +125,7 @@ export function useWatchParty({
   const [notice, setNotice] = useState<string | null>(null);
   const [partnerToast, setPartnerToast] = useState<string | null>(null);
   const [serverClockOffsetMs, setServerClockOffsetMs] = useState(0);
+  const [clockOffsetReliable, setClockOffsetReliable] = useState(false);
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -134,10 +136,13 @@ export function useWatchParty({
   const roomStateRef = useRef<RoomState | null>(null);
   const rawParticipantsRef = useRef<Participant[]>([]);
   const serverClockOffsetMsRef = useRef(0);
+  const clockOffsetReliableRef = useRef(false);
   const isChatVisibleRef = useRef(isChatVisible);
   const seenMessageIdsRef = useRef<Set<string>>(new Set());
   const initialMessagesLoadedRef = useRef(false);
   const lastActionIdRef = useRef<string | null>(null);
+  const lastAppliedSeqRef = useRef<number>(0);
+  const lastAppliedUpdatedAtRef = useRef<number>(0);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const cleanedUpRef = useRef(false);
   const localFileInfoRef = useRef<ParticipantFileInfo | null>(null);
@@ -272,6 +277,8 @@ export function useWatchParty({
       const amHost = initialRoomData.hostId === participantId;
       const initialPlayback = parsePlayback(initialRoomData.playback);
       lastActionIdRef.current = initialPlayback.actionId;
+      lastAppliedSeqRef.current = initialPlayback.seq;
+      lastAppliedUpdatedAtRef.current = initialPlayback.updatedAt;
 
       const seedState: RoomState = {
         roomId,
@@ -320,12 +327,26 @@ export function useWatchParty({
           });
       }, HEARTBEAT_INTERVAL_MS);
 
-      const reconcileParticipants = (rawList: Participant[]) => {
+      const reconcileParticipants = (rawList: Participant[], isCommittedSnapshot = true) => {
         const selfDoc = rawList.find((p) => p.id === participantId);
-        if (selfDoc && typeof selfDoc.lastSeen === 'number' && selfDoc.lastSeen > 0) {
+        if (
+          isCommittedSnapshot &&
+          selfDoc &&
+          typeof selfDoc.lastSeen === 'number' &&
+          selfDoc.lastSeen > 0
+        ) {
           const offset = selfDoc.lastSeen - Date.now();
-          serverClockOffsetMsRef.current = offset;
-          setServerClockOffsetMs(offset);
+          if (
+            !clockOffsetReliableRef.current ||
+            Math.abs(offset - serverClockOffsetMsRef.current) > 1500
+          ) {
+            serverClockOffsetMsRef.current = offset;
+            setServerClockOffsetMs(offset);
+          }
+          if (!clockOffsetReliableRef.current) {
+            clockOffsetReliableRef.current = true;
+            setClockOffsetReliable(true);
+          }
         }
         const serverNow = Date.now() + serverClockOffsetMsRef.current;
         rawParticipantsRef.current = rawList;
@@ -368,7 +389,7 @@ export function useWatchParty({
 
       stalenessTimer = setInterval(() => {
         if (rawParticipantsRef.current.length > 0) {
-          reconcileParticipants(rawParticipantsRef.current);
+          reconcileParticipants(rawParticipantsRef.current, false);
         }
       }, HEARTBEAT_INTERVAL_MS);
 
@@ -380,38 +401,71 @@ export function useWatchParty({
             return;
           }
           setConnectionStatus(navigator.onLine ? 'connected' : 'reconnecting');
+
+          // Ignore local latency-compensated pending writes to avoid clock/echo jitter
+          if (snap.metadata.hasPendingWrites) {
+            return;
+          }
+
           const data = snap.data({ serverTimestamps: 'estimate' });
           const nextPlayback = parsePlayback(data.playback);
           const base = roomStateRef.current || seedState;
+          const nextHostId = typeof data.hostId === 'string' ? data.hostId : base.hostId;
 
-          // Trigger remote partner toast when actionId changes from someone else
-          if (
-            nextPlayback.actionId &&
-            nextPlayback.actionId !== lastActionIdRef.current
-          ) {
-            lastActionIdRef.current = nextPlayback.actionId;
-            if (nextPlayback.updatedById && nextPlayback.updatedById !== participantId) {
-              const partnerCount = base.participants.filter((p) => p.id !== participantId).length;
-              const actorLabel = partnerCount > 1 ? nextPlayback.updatedByName : 'Partner';
-              if (nextPlayback.action === 'play') {
-                showToast(`${actorLabel} played`);
-              } else if (nextPlayback.action === 'pause') {
-                showToast(`${actorLabel} paused`);
-              } else if (nextPlayback.action === 'seek') {
-                showToast(`${actorLabel} jumped to ${formatShortTime(nextPlayback.currentTime)}`);
-              } else if (nextPlayback.action === 'rate') {
-                showToast(`${actorLabel} set speed to ${nextPlayback.playbackRate}x`);
-              } else if (nextPlayback.action === 'buffer-pause') {
-                showToast(`${actorLabel} is buffering...`);
-              } else if (nextPlayback.action === 'buffer-resume') {
-                showToast(`${actorLabel} caught up — resumed`);
-              }
+          // Ignore our own playback writes echoed back from Firestore
+          if (nextPlayback.updatedById && nextPlayback.updatedById === participantId) {
+            if (nextPlayback.seq >= lastAppliedSeqRef.current) {
+              lastAppliedSeqRef.current = nextPlayback.seq;
+              lastAppliedUpdatedAtRef.current = nextPlayback.updatedAt;
+            }
+            if (nextHostId !== base.hostId) {
+              const updatedHostOnly: RoomState = { ...base, hostId: nextHostId };
+              roomStateRef.current = updatedHostOnly;
+              setRoomState(updatedHostOnly);
+            }
+            return;
+          }
+
+          // Ordering: discard duplicate or stale updates
+          const isDuplicateId =
+            Boolean(nextPlayback.actionId) &&
+            nextPlayback.actionId === lastActionIdRef.current;
+          const isOlderSeq = nextPlayback.seq < lastAppliedSeqRef.current;
+          const isSameSeqOlderTime =
+            nextPlayback.seq === lastAppliedSeqRef.current &&
+            nextPlayback.action !== 'init' &&
+            nextPlayback.updatedAt <= lastAppliedUpdatedAtRef.current;
+
+          if (isDuplicateId || isOlderSeq || isSameSeqOlderTime) {
+            return;
+          }
+
+          lastActionIdRef.current = nextPlayback.actionId;
+          lastAppliedSeqRef.current = nextPlayback.seq;
+          lastAppliedUpdatedAtRef.current = nextPlayback.updatedAt;
+
+          // Trigger remote partner toast when action comes from another participant
+          if (nextPlayback.updatedById && nextPlayback.updatedById !== participantId) {
+            const partnerCount = base.participants.filter((p) => p.id !== participantId).length;
+            const actorLabel = partnerCount > 1 ? nextPlayback.updatedByName : 'Partner';
+            if (nextPlayback.action === 'play') {
+              showToast(`${actorLabel} played`);
+            } else if (nextPlayback.action === 'pause') {
+              showToast(`${actorLabel} paused`);
+            } else if (nextPlayback.action === 'seek') {
+              showToast(`${actorLabel} jumped to ${formatShortTime(nextPlayback.currentTime)}`);
+            } else if (nextPlayback.action === 'rate') {
+              showToast(`${actorLabel} set speed to ${nextPlayback.playbackRate}x`);
+            } else if (nextPlayback.action === 'buffer-pause') {
+              showToast(`${actorLabel} is buffering...`);
+            } else if (nextPlayback.action === 'buffer-resume') {
+              showToast(`${actorLabel} caught up — resumed`);
             }
           }
 
           const next: RoomState = {
             ...base,
-            hostId: typeof data.hostId === 'string' ? data.hostId : base.hostId,
+            hostId: nextHostId,
             playback: nextPlayback,
           };
           roomStateRef.current = next;
@@ -444,7 +498,7 @@ export function useWatchParty({
               fileInfo: parseFileInfo(raw.fileInfo),
             };
           });
-          reconcileParticipants(rawList);
+          reconcileParticipants(rawList, !snap.metadata.hasPendingWrites);
         },
         () => {
           setConnectionStatus('reconnecting');
@@ -558,19 +612,49 @@ export function useWatchParty({
       const actionId = `${participantId.slice(0, 6)}_${Date.now()}_${Math.random()
         .toString(36)
         .slice(2, 6)}`;
+      const nextSeq =
+        Math.max(lastAppliedSeqRef.current, roomStateRef.current?.playback.seq ?? 0) + 1;
+      const estimatedServerNow = Date.now() + serverClockOffsetMsRef.current;
+      const cleanName = displayName.trim().slice(0, 32) || 'Partner';
+      const clampedTime = Math.max(0, payload.currentTime);
+
       lastActionIdRef.current = actionId;
+      lastAppliedSeqRef.current = nextSeq;
+      lastAppliedUpdatedAtRef.current = estimatedServerNow;
+
+      // Optimistically update local UI playback state immediately
+      if (roomStateRef.current) {
+        const nextLocalState: RoomState = {
+          ...roomStateRef.current,
+          playback: {
+            isPlaying: payload.isPlaying,
+            currentTime: clampedTime,
+            playbackRate: payload.playbackRate,
+            updatedAt: estimatedServerNow,
+            updatedById: participantId,
+            updatedByName: cleanName,
+            action,
+            actionId,
+            seq: nextSeq,
+            pausedForBuffer: Boolean(payload.pausedForBuffer),
+          },
+        };
+        roomStateRef.current = nextLocalState;
+        setRoomState(nextLocalState);
+      }
 
       try {
         await updateDoc(doc(db, 'rooms', roomId), {
           playback: {
             isPlaying: payload.isPlaying,
-            currentTime: Math.max(0, payload.currentTime),
+            currentTime: clampedTime,
             playbackRate: payload.playbackRate,
             updatedAt: serverTimestamp(),
             updatedById: participantId,
-            updatedByName: displayName.trim().slice(0, 32) || 'Partner',
+            updatedByName: cleanName,
             action,
             actionId,
+            seq: nextSeq,
             pausedForBuffer: Boolean(payload.pausedForBuffer),
           },
         });
@@ -651,6 +735,7 @@ export function useWatchParty({
     bothReady,
     fileMismatchWarning,
     serverClockOffsetMs,
+    clockOffsetReliable,
     unreadCount,
     isOnline,
     connectionStatus,

@@ -137,6 +137,7 @@ export async function createFirestoreRoom(
       updatedByName: cleanHostName,
       action: 'init',
       actionId: 'init',
+      seq: 0,
       pausedForBuffer: false,
     },
   });
