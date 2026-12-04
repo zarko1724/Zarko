@@ -18,19 +18,26 @@ interface ActiveSession {
   roomId: string;
   displayName: string;
   participantId: string;
+  isCreator: boolean;
 }
 
-function parseRoomIdFromPath(pathname: string): string | null {
-  const match = pathname.match(/^\/room\/([a-zA-Z0-9_-]{3,32})\/?$/);
-  if (match) return match[1];
-  const params = new URLSearchParams(window.location.search);
-  const queryRoom = params.get('room');
-  return queryRoom && /^[a-zA-Z0-9_-]{3,32}$/.test(queryRoom) ? queryRoom : null;
+function parseRoomIdFromUrl(urlInput: string): string | null {
+  try {
+    const origin =
+      typeof window !== 'undefined' ? window.location.origin : 'https://example.com';
+    const url = new URL(urlInput, origin);
+    const match = url.pathname.match(/^\/room\/([a-zA-Z0-9_-]{3,32})\/?$/);
+    if (match) return match[1];
+    const queryRoom = url.searchParams.get('room');
+    return queryRoom && /^[a-zA-Z0-9_-]{3,32}$/.test(queryRoom) ? queryRoom : null;
+  } catch {
+    return null;
+  }
 }
 
 export default function App() {
   const [routeRoomId, setRouteRoomId] = useState<string | null>(() =>
-    parseRoomIdFromPath(window.location.pathname)
+    parseRoomIdFromUrl(`${window.location.pathname}${window.location.search}`)
   );
   const [session, setSession] = useState<ActiveSession | null>(null);
   const [checkingRoom, setCheckingRoom] = useState(false);
@@ -38,7 +45,9 @@ export default function App() {
 
   useEffect(() => {
     const onPopState = () => {
-      const nextRoomId = parseRoomIdFromPath(window.location.pathname);
+      const nextRoomId = parseRoomIdFromUrl(
+        `${window.location.pathname}${window.location.search}`
+      );
       setRouteRoomId(nextRoomId);
       setRoomCheckError(null);
       if (!nextRoomId) {
@@ -49,7 +58,7 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  // Verify room existence in Firestore when a user opens /room/{roomId} directly
+  // Verify room existence and capacity in Firestore when opening an invite link (/room/{id} or ?room={id})
   useEffect(() => {
     if (!routeRoomId) {
       setCheckingRoom(false);
@@ -72,6 +81,8 @@ export default function App() {
         if (cancelled) return;
         if (!res.exists || !res.active) {
           setRoomCheckError('Room not found');
+        } else if (res.isFull) {
+          setRoomCheckError('Room is full');
         }
         setCheckingRoom(false);
       })
@@ -87,10 +98,11 @@ export default function App() {
   }, [routeRoomId, session]);
 
   const navigateTo = useCallback((path: string) => {
-    if (window.location.pathname !== path) {
+    const current = `${window.location.pathname}${window.location.search}`;
+    if (current !== path) {
       window.history.pushState({}, '', path);
     }
-    setRouteRoomId(parseRoomIdFromPath(path));
+    setRouteRoomId(parseRoomIdFromUrl(path));
   }, []);
 
   const handleCreateRoom = useCallback(
@@ -101,8 +113,9 @@ export default function App() {
         roomId,
         displayName,
         participantId: hostId,
+        isCreator: true,
       });
-      navigateTo(`/room/${roomId}`);
+      navigateTo(`/?room=${encodeURIComponent(roomId)}`);
     },
     [navigateTo]
   );
@@ -113,13 +126,17 @@ export default function App() {
       if (!check.exists || !check.active) {
         throw new Error('Room not found');
       }
+      if (check.isFull) {
+        throw new Error('Room is full');
+      }
       setRoomCheckError(null);
       setSession({
         roomId,
         displayName,
         participantId: generateParticipantId(),
+        isCreator: false,
       });
-      navigateTo(`/room/${roomId}`);
+      navigateTo(`/?room=${encodeURIComponent(roomId)}`);
     },
     [navigateTo]
   );
@@ -131,6 +148,7 @@ export default function App() {
         roomId: routeRoomId,
         displayName: options.displayName,
         participantId: generateParticipantId(),
+        isCreator: false,
       });
     },
     [routeRoomId]
@@ -184,12 +202,18 @@ export default function App() {
           <main className="w-full max-w-md mx-auto my-auto text-center">
             <div className="rounded-3xl glossy-surface border border-[#0D0D0D]/40 p-7 sm:p-8 text-[#CBCFCD]">
               <h1 className="font-display text-xl sm:text-2xl font-extrabold uppercase tracking-tight text-[#CBCFCD]">
-                {roomCheckError === 'Room not found' ? 'ROOM NOT FOUND' : 'UNABLE TO JOIN'}
+                {roomCheckError === 'Room not found'
+                  ? 'ROOM NOT FOUND'
+                  : roomCheckError === 'Room is full'
+                    ? 'ROOM IS FULL'
+                    : 'UNABLE TO JOIN'}
               </h1>
               <p className="mt-3 text-sm font-light text-[#CBCFCD]/80">
                 {roomCheckError === 'Room not found'
                   ? `Room "${routeRoomId}" does not exist or has ended.`
-                  : roomCheckError}
+                  : roomCheckError === 'Room is full'
+                    ? 'Room is full. Please ask the host or try another room.'
+                    : roomCheckError}
               </p>
               <div className="mt-6 flex flex-col items-center">
                 <button
@@ -225,6 +249,7 @@ export default function App() {
       roomId={session.roomId}
       displayName={session.displayName}
       participantId={session.participantId}
+      isCreator={session.isCreator}
       onLeave={handleLeaveRoom}
     />
   );

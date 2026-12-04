@@ -1,7 +1,8 @@
-import React, { useCallback, useState } from 'react';
-import { LogOut, Users, WifiOff, X } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { LogOut, Share2, Users, WifiOff, X } from 'lucide-react';
 import { useWatchParty } from '../hooks/useWatchParty';
 import { ChatPanel } from './ChatPanel';
+import { InviteSection } from './InviteSection';
 import { ParticipantsPanel } from './ParticipantsPanel';
 import { VideoStage } from './VideoStage';
 
@@ -9,6 +10,7 @@ interface RoomPageProps {
   roomId: string;
   displayName: string;
   participantId: string;
+  isCreator?: boolean;
   onLeave: () => void;
 }
 
@@ -16,9 +18,12 @@ export const RoomPage: React.FC<RoomPageProps> = ({
   roomId,
   displayName,
   participantId,
+  isCreator = false,
   onLeave,
 }) => {
   const [showParticipants, setShowParticipants] = useState(false);
+  const [showInvite, setShowInvite] = useState(() => Boolean(isCreator));
+  const [inviteDismissedOrToggled, setInviteDismissedOrToggled] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isFullscreenChatOpen, setIsFullscreenChatOpen] = useState(false);
 
@@ -53,6 +58,23 @@ export const RoomPage: React.FC<RoomPageProps> = ({
     isChatVisible,
   });
 
+  // Auto-hide the initial creator invite card once partner joins (if not manually toggled)
+  useEffect(() => {
+    if (partnerOnline && !inviteDismissedOrToggled && showInvite) {
+      setShowInvite(false);
+    }
+  }, [partnerOnline, inviteDismissedOrToggled, showInvite]);
+
+  const handleToggleInvite = () => {
+    setInviteDismissedOrToggled(true);
+    setShowInvite((open) => !open);
+  };
+
+  const handleCloseInvite = () => {
+    setInviteDismissedOrToggled(true);
+    setShowInvite(false);
+  };
+
   const handleFullscreenChange = useCallback((fs: boolean) => {
     setIsFullscreen(fs);
     if (!fs) {
@@ -78,10 +100,16 @@ export const RoomPage: React.FC<RoomPageProps> = ({
         <main className="w-full max-w-md mx-auto my-auto text-center">
           <div className="rounded-3xl glossy-surface border border-[#0D0D0D]/40 p-7 sm:p-8 text-[#CBCFCD]">
             <h1 className="font-display text-xl sm:text-2xl font-extrabold uppercase tracking-tight">
-              {joinError === 'Room not found.' ? 'ROOM NOT FOUND' : 'UNABLE TO JOIN'}
+              {joinError === 'Room not found.'
+                ? 'ROOM NOT FOUND'
+                : joinError === 'Room is full'
+                  ? 'ROOM IS FULL'
+                  : 'UNABLE TO JOIN'}
             </h1>
             <p className="mt-3 text-sm font-light text-[#CBCFCD]/80">
-              {joinError}
+              {joinError === 'Room is full'
+                ? 'Room is full. Please ask the host or try another room.'
+                : joinError}
             </p>
             <div className="mt-6 flex flex-col items-center">
               <button
@@ -104,7 +132,7 @@ export const RoomPage: React.FC<RoomPageProps> = ({
   }
 
   return (
-    <div className="h-dvh w-full matte-canvas text-[#0D0D0D] flex flex-col p-2.5 sm:p-4 gap-2 sm:gap-3 overflow-hidden pb-[max(0.625rem,env(safe-area-inset-bottom))]">
+    <div className="relative h-dvh w-full matte-canvas text-[#0D0D0D] flex flex-col p-2.5 sm:p-4 gap-2 sm:gap-3 overflow-hidden pb-[max(0.625rem,env(safe-area-inset-bottom))]">
       {/* Top Matte Room Header */}
       <header className="z-30 w-full px-1 sm:px-2 py-0.5 flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 sm:gap-3.5 min-w-0">
@@ -121,7 +149,7 @@ export const RoomPage: React.FC<RoomPageProps> = ({
 
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {/* Partner online/offline pill */}
-          <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#2A2D2C] border border-[#0D0D0D]/30 text-[11px] sm:text-xs font-medium text-[#CBCFCD] whitespace-nowrap">
+          <div className="hidden xs:inline-flex sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#2A2D2C] border border-[#0D0D0D]/30 text-[11px] sm:text-xs font-medium text-[#CBCFCD] whitespace-nowrap">
             <span
               className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                 partnerOnline ? 'coral-glow-dot' : 'bg-[#CBCFCD]/40'
@@ -130,6 +158,21 @@ export const RoomPage: React.FC<RoomPageProps> = ({
             />
             <span>{partnerOnline ? 'Partner online' : 'Partner offline'}</span>
           </div>
+
+          <button
+            type="button"
+            onClick={handleToggleInvite}
+            aria-label="Invite to room"
+            aria-expanded={showInvite}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium transition-colors whitespace-nowrap shrink-0 min-h-[34px] ${
+              showInvite
+                ? 'bg-[#0D0D0D] border-[#0D0D0D] text-[#CBCFCD]'
+                : 'bg-transparent hover:bg-[#0D0D0D]/5 border-[#0D0D0D]/35 text-[#0D0D0D]'
+            }`}
+          >
+            <Share2 className="w-3.5 h-3.5" />
+            <span>Invite</span>
+          </button>
 
           <button
             type="button"
@@ -152,6 +195,13 @@ export const RoomPage: React.FC<RoomPageProps> = ({
           </button>
         </div>
       </header>
+
+      {/* Invite Section inside the room */}
+      <InviteSection
+        isOpen={showInvite}
+        roomId={roomId}
+        onClose={handleCloseInvite}
+      />
 
       {/* Reconnecting / Error Banner */}
       {(!isOnline || connectionStatus === 'reconnecting' || notice) && (
@@ -235,6 +285,11 @@ export const RoomPage: React.FC<RoomPageProps> = ({
         roomId={roomId}
         participants={participants}
         selfId={selfId}
+        onOpenInvite={() => {
+          setShowParticipants(false);
+          setInviteDismissedOrToggled(true);
+          setShowInvite(true);
+        }}
         onClose={() => setShowParticipants(false)}
       />
     </div>

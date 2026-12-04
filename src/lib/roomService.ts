@@ -1,8 +1,19 @@
-import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+} from 'firebase/firestore';
 import { db } from './firebase';
 
 const ROOM_CODE_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 const ROOM_ID_REGEX = /^[a-zA-Z0-9_-]{3,32}$/;
+
+export const MAX_ROOM_PARTICIPANTS = 2;
+const STALE_JOIN_CHECK_MS = 60_000;
 
 export function isValidRoomId(roomId: string): boolean {
   return ROOM_ID_REGEX.test(roomId.trim());
@@ -11,8 +22,32 @@ export function isValidRoomId(roomId: string): boolean {
 export function extractRoomCode(input: string): string {
   const trimmed = input.trim();
   if (!trimmed) return '';
-  const match = trimmed.match(/\/room\/([a-zA-Z0-9_-]{3,32})/i);
-  if (match) return match[1];
+
+  // Support full URLs like https://domain/?room=abc123 or https://domain/room/abc123
+  try {
+    if (/^https?:\/\//i.test(trimmed) || trimmed.includes('?room=')) {
+      const url = new URL(
+        trimmed.startsWith('http') ? trimmed : `https://example.com/${trimmed.replace(/^\/+/, '')}`
+      );
+      const queryRoom = url.searchParams.get('room');
+      if (queryRoom && isValidRoomId(queryRoom)) {
+        return queryRoom.trim();
+      }
+      const pathMatch = url.pathname.match(/\/room\/([a-zA-Z0-9_-]{3,32})/i);
+      if (pathMatch) {
+        return pathMatch[1];
+      }
+    }
+  } catch {
+    // Fallback to regex parsing below
+  }
+
+  const pathMatch = trimmed.match(/\/room\/([a-zA-Z0-9_-]{3,32})/i);
+  if (pathMatch) return pathMatch[1];
+
+  const queryMatch = trimmed.match(/[?&]room=([a-zA-Z0-9_-]{3,32})/i);
+  if (queryMatch) return queryMatch[1];
+
   const cleaned = trimmed.replace(/[^a-zA-Z0-9_-]/g, '');
   return cleaned.slice(0, 32);
 }
@@ -36,6 +71,43 @@ function randomRoomCode(length = 6): string {
   return code;
 }
 
+export function parseFirestoreMillis(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw;
+  }
+  if (raw instanceof Timestamp) {
+    return raw.toMillis();
+  }
+  if (
+    raw &&
+    typeof raw === 'object' &&
+    'toMillis' in raw &&
+    typeof (raw as { toMillis: unknown }).toMillis === 'function'
+  ) {
+    return (raw as { toMillis: () => number }).toMillis();
+  }
+  return null;
+}
+
+export function countActiveParticipants(
+  docs: Array<{ id: string; data: () => Record<string, unknown> }>,
+  excludeId?: string
+): number {
+  const now = Date.now();
+  let count = 0;
+  for (const d of docs) {
+    if (excludeId && d.id === excludeId) continue;
+    const raw = d.data();
+    const lastSeenMs = parseFirestoreMillis(raw.lastSeen);
+    const joinedAtMs = parseFirestoreMillis(raw.joinedAt);
+    const referenceMs = lastSeenMs ?? joinedAtMs;
+    if (referenceMs === null || now - referenceMs <= STALE_JOIN_CHECK_MS) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 export async function createFirestoreRoom(
   displayName: string
 ): Promise<{ roomId: string; hostId: string }> {
@@ -55,6 +127,7 @@ export async function createFirestoreRoom(
     hostId,
     createdAt: serverTimestamp(),
     active: true,
+    maxParticipants: MAX_ROOM_PARTICIPANTS,
     playback: {
       isPlaying: false,
       currentTime: 0,
@@ -74,21 +147,42 @@ export async function createFirestoreRoom(
 export async function checkRoomExists(roomId: string): Promise<{
   exists: boolean;
   active: boolean;
+  isFull: boolean;
+  maxParticipants: number;
   hostId?: string;
   hostName?: string;
 }> {
   const trimmed = roomId.trim();
   if (!isValidRoomId(trimmed)) {
-    return { exists: false, active: false };
+    return { exists: false, active: false, isFull: false, maxParticipants: MAX_ROOM_PARTICIPANTS };
   }
   const snap = await getDoc(doc(db, 'rooms', trimmed));
   if (!snap.exists()) {
-    return { exists: false, active: false };
+    return { exists: false, active: false, isFull: false, maxParticipants: MAX_ROOM_PARTICIPANTS };
   }
   const data = snap.data();
+  const active = data.active !== false;
+  const maxParticipants =
+    typeof data.maxParticipants === 'number' && data.maxParticipants > 0
+      ? data.maxParticipants
+      : MAX_ROOM_PARTICIPANTS;
+
+  let isFull = false;
+  if (active) {
+    try {
+      const participantsSnap = await getDocs(collection(db, 'rooms', trimmed, 'participants'));
+      const activeCount = countActiveParticipants(participantsSnap.docs);
+      isFull = activeCount >= maxParticipants;
+    } catch {
+      isFull = false;
+    }
+  }
+
   return {
     exists: true,
-    active: data.active !== false,
+    active,
+    isFull,
+    maxParticipants,
     hostId: typeof data.hostId === 'string' ? data.hostId : undefined,
     hostName: typeof data.hostName === 'string' ? data.hostName : undefined,
   };

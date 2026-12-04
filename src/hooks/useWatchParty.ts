@@ -5,6 +5,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   limitToLast,
   onSnapshot,
   orderBy,
@@ -24,6 +25,7 @@ import type {
   RoomState,
 } from '../../shared/types';
 import { db, firebaseConfig, formatFirebaseError } from '../lib/firebase';
+import { countActiveParticipants, MAX_ROOM_PARTICIPANTS } from '../lib/roomService';
 
 interface UseWatchPartyOptions {
   roomId: string;
@@ -250,6 +252,23 @@ export function useWatchParty({
       }
 
       const initialRoomData = roomSnap.data();
+      const maxParticipants =
+        typeof initialRoomData.maxParticipants === 'number' && initialRoomData.maxParticipants > 0
+          ? initialRoomData.maxParticipants
+          : MAX_ROOM_PARTICIPANTS;
+
+      try {
+        const existingSnap = await getDocs(collection(db, 'rooms', roomId, 'participants'));
+        if (cancelled) return;
+        const activeOthers = countActiveParticipants(existingSnap.docs, participantId);
+        if (activeOthers >= maxParticipants) {
+          setJoinError('Room is full');
+          return;
+        }
+      } catch {
+        // Proceed if participant pre-check is temporarily unavailable
+      }
+
       const amHost = initialRoomData.hostId === participantId;
       const initialPlayback = parsePlayback(initialRoomData.playback);
       lastActionIdRef.current = initialPlayback.actionId;

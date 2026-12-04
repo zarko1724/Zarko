@@ -53,6 +53,8 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
     } catch (err) {
       if (err instanceof Error && err.message === 'Room not found') {
         setError('Room not found. Check the room code and try again.');
+      } else if (err instanceof Error && err.message === 'Room is full') {
+        setError('Room is full.');
       } else {
         setError(formatFirebaseError(err, 'Unable to join this room right now.'));
       }
@@ -197,13 +199,13 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
             </div>
 
             <label className="block text-xs font-normal text-[#CBCFCD]/80 mb-2">
-              Room code
+              Join with Room Code
             </label>
             <input
               type="text"
               value={roomInput}
               onChange={(e) => setRoomInput(e.target.value)}
-              placeholder="e.g., abc123"
+              placeholder="Enter room code (e.g., abc123)"
               autoFocus
               className="w-full px-4 py-3.5 rounded-2xl bg-[#0D0D0D]/60 border border-[#CBCFCD]/20 text-sm text-[#CBCFCD] placeholder:text-[#CBCFCD]/40 focus:outline-none focus:border-[#CBCFCD]/70 transition-colors mb-4"
             />

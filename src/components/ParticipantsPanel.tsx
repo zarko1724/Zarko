@@ -7,6 +7,7 @@ interface ParticipantsPanelProps {
   roomId: string;
   participants: Participant[];
   selfId: string;
+  onOpenInvite: () => void;
   onClose: () => void;
 }
 
@@ -15,6 +16,7 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({
   roomId,
   participants,
   selfId,
+  onOpenInvite,
   onClose,
 }) => {
   if (!isOpen) return null;
@@ -47,10 +49,17 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({
           </button>
         </div>
 
-        <div className="px-5 py-3 border-b border-[#CBCFCD]/15 bg-[#0D0D0D]/25">
+        <div className="px-5 py-3 border-b border-[#CBCFCD]/15 bg-[#0D0D0D]/25 flex items-center justify-between gap-3">
           <p className="text-[11px] font-light text-[#CBCFCD]/75">
-            Share room code <span className="font-mono-tabular font-medium text-[#CBCFCD]">{roomId}</span> so your partner can join. Either person can control playback once both files are ready.
+            Share code <span className="font-mono-tabular font-medium text-[#CBCFCD]">{roomId}</span> or send an invite link.
           </p>
+          <button
+            type="button"
+            onClick={onOpenInvite}
+            className="px-3.5 py-1.5 rounded-full bg-[#0D0D0D] hover:bg-[#0D0D0D]/80 border border-[#CBCFCD]/20 text-[11px] font-medium text-[#CBCFCD] transition-colors shrink-0"
+          >
+            Invite
+          </button>
         </div>
 
         {/* Participant List */}
