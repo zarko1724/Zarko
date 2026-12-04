@@ -76,11 +76,15 @@ export default function App() {
     setCheckingRoom(true);
     setRoomCheckError(null);
 
-    checkRoomExists(routeRoomId)
+    const persistentClientId = generateParticipantId();
+
+    checkRoomExists(routeRoomId, persistentClientId)
       .then((res) => {
         if (cancelled) return;
-        if (!res.exists || !res.active) {
+        if (!res.exists) {
           setRoomCheckError('Room not found');
+        } else if (res.ended || !res.active) {
+          setRoomCheckError('Room has ended');
         } else if (res.isFull) {
           setRoomCheckError('Room is full');
         }
@@ -122,9 +126,13 @@ export default function App() {
 
   const handleJoinFromHome = useCallback(
     async (roomId: string, displayName: string) => {
-      const check = await checkRoomExists(roomId);
-      if (!check.exists || !check.active) {
+      const clientId = generateParticipantId();
+      const check = await checkRoomExists(roomId, clientId);
+      if (!check.exists) {
         throw new Error('Room not found');
+      }
+      if (check.ended || !check.active) {
+        throw new Error('Room has ended');
       }
       if (check.isFull) {
         throw new Error('Room is full');
@@ -133,7 +141,7 @@ export default function App() {
       setSession({
         roomId,
         displayName,
-        participantId: generateParticipantId(),
+        participantId: clientId,
         isCreator: false,
       });
       navigateTo(`/?room=${encodeURIComponent(roomId)}`);
@@ -204,16 +212,20 @@ export default function App() {
               <h1 className="font-display text-xl sm:text-2xl font-extrabold uppercase tracking-tight text-[#CBCFCD]">
                 {roomCheckError === 'Room not found'
                   ? 'ROOM NOT FOUND'
-                  : roomCheckError === 'Room is full'
-                    ? 'ROOM IS FULL'
-                    : 'UNABLE TO JOIN'}
+                  : roomCheckError === 'Room has ended'
+                    ? 'ROOM ENDED'
+                    : roomCheckError === 'Room is full'
+                      ? 'ROOM IS FULL'
+                      : 'UNABLE TO JOIN'}
               </h1>
               <p className="mt-3 text-sm font-light text-[#CBCFCD]/80">
                 {roomCheckError === 'Room not found'
-                  ? `Room "${routeRoomId}" does not exist or has ended.`
-                  : roomCheckError === 'Room is full'
-                    ? 'Room is full. Please ask the host or try another room.'
-                    : roomCheckError}
+                  ? `Room "${routeRoomId}" does not exist.`
+                  : roomCheckError === 'Room has ended'
+                    ? `Room "${routeRoomId}" has ended.`
+                    : roomCheckError === 'Room is full'
+                      ? 'Room is full. Please ask the host or try another room.'
+                      : roomCheckError}
               </p>
               <div className="mt-6 flex flex-col items-center">
                 <button

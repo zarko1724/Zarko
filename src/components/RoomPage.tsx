@@ -105,9 +105,11 @@ export const RoomPage: React.FC<RoomPageProps> = ({
             <h1 className="font-display text-xl sm:text-2xl font-extrabold uppercase tracking-tight">
               {joinError === 'Room not found.'
                 ? 'ROOM NOT FOUND'
-                : joinError === 'Room is full'
-                  ? 'ROOM IS FULL'
-                  : 'UNABLE TO JOIN'}
+                : joinError === 'This room has ended.'
+                  ? 'ROOM ENDED'
+                  : joinError === 'Room is full'
+                    ? 'ROOM IS FULL'
+                    : 'UNABLE TO JOIN'}
             </h1>
             <p className="mt-3 text-sm font-light text-[#CBCFCD]/80">
               {joinError === 'Room is full'

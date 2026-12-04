@@ -83,6 +83,9 @@ export const JoinGate: React.FC<JoinGateProps> = ({ roomId, onJoin, onBackHome }
             </button>
             <span className="mt-2 h-[2px] w-20 rounded-full coral-glow-strip" aria-hidden="true" />
           </div>
+          <p className="mt-4 text-center text-[11px] font-light text-[#CBCFCD]/60">
+            Room activity and chat messages are saved.
+          </p>
         </form>
       </main>
 

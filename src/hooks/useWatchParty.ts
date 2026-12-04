@@ -2,10 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   addDoc,
   collection,
-  deleteDoc,
   doc,
   getDoc,
   getDocs,
+  increment,
   limitToLast,
   onSnapshot,
   orderBy,
@@ -20,9 +20,11 @@ import type {
   ChatMessage,
   Participant,
   ParticipantFileInfo,
+  ParticipantRole,
   PlaybackAction,
   PlaybackState,
   RoomState,
+  RoomStatus,
   WatchMode,
   YouTubeAction,
   YouTubePlaybackState,
@@ -37,8 +39,8 @@ interface UseWatchPartyOptions {
   isChatVisible: boolean;
 }
 
-const HEARTBEAT_INTERVAL_MS = 10_000;
-const STALE_PARTICIPANT_MS = 30_000;
+const HEARTBEAT_INTERVAL_MS = 30_000;
+const STALE_PARTICIPANT_MS = 90_000;
 
 function parseTimestampMs(raw: unknown): number | null {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
@@ -58,12 +60,43 @@ function parseTimestampMs(raw: unknown): number | null {
   return null;
 }
 
-function buildParticipantRestDeleteUrl(roomId: string, participantId: string): string {
-  const projectId = encodeURIComponent(firebaseConfig.projectId);
+function sendKeepaliveLeaveCommit(roomId: string, participantId: string): void {
+  if (typeof fetch !== 'function') return;
+  const projectId = firebaseConfig.projectId;
   const apiKey = encodeURIComponent(firebaseConfig.apiKey);
-  const rId = encodeURIComponent(roomId);
-  const pId = encodeURIComponent(participantId);
-  return `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/rooms/${rId}/participants/${pId}?key=${apiKey}`;
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/(default)/documents:commit?key=${apiKey}`;
+  const docName = `projects/${projectId}/databases/(default)/documents/rooms/${roomId}/participants/${participantId}`;
+
+  try {
+    fetch(url, {
+      method: 'POST',
+      keepalive: true,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        writes: [
+          {
+            update: {
+              name: docName,
+              fields: {
+                isOnline: { booleanValue: false },
+              },
+            },
+            updateMask: {
+              fieldPaths: ['isOnline'],
+            },
+            updateTransforms: [
+              { fieldPath: 'leftAt', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'lastSeenAt', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'lastSeen', setToServerValue: 'REQUEST_TIME' },
+            ],
+            currentDocument: { exists: true },
+          },
+        ],
+      }),
+    }).catch(() => {});
+  } catch {
+    // ignore network errors during unload
+  }
 }
 
 function formatShortTime(seconds: number): string {
@@ -214,6 +247,8 @@ export function useWatchParty({
 
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const cleanedUpRef = useRef(false);
+  const leftExplicitlyRef = useRef(false);
+  const joinedSuccessfullyRef = useRef(false);
   const localFileInfoRef = useRef<ParticipantFileInfo | null>(null);
   const localAdPlayingRef = useRef<boolean>(false);
 
@@ -229,10 +264,26 @@ export function useWatchParty({
     const handleOnline = () => {
       setIsOnline(true);
       setConnectionStatus('connected');
+      if (joinedSuccessfullyRef.current && !cleanedUpRef.current) {
+        updateDoc(doc(db, 'rooms', roomId, 'participants', participantId), {
+          isOnline: true,
+          leftAt: null,
+          lastSeenAt: serverTimestamp(),
+          lastSeen: serverTimestamp(),
+        }).catch(() => {});
+      }
     };
     const handleOffline = () => {
       setIsOnline(false);
       setConnectionStatus('reconnecting');
+      if (joinedSuccessfullyRef.current && !cleanedUpRef.current) {
+        updateDoc(doc(db, 'rooms', roomId, 'participants', participantId), {
+          isOnline: false,
+          leftAt: serverTimestamp(),
+          lastSeenAt: serverTimestamp(),
+          lastSeen: serverTimestamp(),
+        }).catch(() => {});
+      }
     };
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
@@ -240,7 +291,7 @@ export function useWatchParty({
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, []);
+  }, [roomId, participantId]);
 
   const showToast = useCallback((message: string) => {
     setPartnerToast(message);
@@ -262,6 +313,8 @@ export function useWatchParty({
   useEffect(() => {
     let cancelled = false;
     cleanedUpRef.current = false;
+    leftExplicitlyRef.current = false;
+    joinedSuccessfullyRef.current = false;
     seenMessageIdsRef.current.clear();
     seenUpdateIdsRef.current.clear();
     seenYtUpdateIdsRef.current.clear();
@@ -279,17 +332,16 @@ export function useWatchParty({
     const participantDocRef = doc(db, 'rooms', roomId, 'participants', participantId);
     const roomDocRef = doc(db, 'rooms', roomId);
 
-    const removeParticipantBestEffort = (useKeepaliveFetch = false) => {
-      deleteDoc(participantDocRef).catch(() => {});
-      if (useKeepaliveFetch && typeof fetch === 'function') {
-        try {
-          fetch(buildParticipantRestDeleteUrl(roomId, participantId), {
-            method: 'DELETE',
-            keepalive: true,
-          }).catch(() => {});
-        } catch {
-          // ignore network errors during unload
-        }
+    const markParticipantLeftBestEffort = (useKeepaliveFetch = false) => {
+      if (!joinedSuccessfullyRef.current) return;
+      updateDoc(participantDocRef, {
+        isOnline: false,
+        leftAt: serverTimestamp(),
+        lastSeenAt: serverTimestamp(),
+        lastSeen: serverTimestamp(),
+      }).catch(() => {});
+      if (useKeepaliveFetch) {
+        sendKeepaliveLeaveCommit(roomId, participantId);
       }
     };
 
@@ -305,15 +357,23 @@ export function useWatchParty({
           // ignore
         }
       });
-      removeParticipantBestEffort(true);
+      if (!leftExplicitlyRef.current) {
+        markParticipantLeftBestEffort(true);
+      }
     };
 
-    const handlePageHideOrUnload = () => {
-      removeParticipantBestEffort(true);
+    const handleBeforeUnload = () => {
+      markParticipantLeftBestEffort(true);
     };
 
-    window.addEventListener('beforeunload', handlePageHideOrUnload);
-    window.addEventListener('pagehide', handlePageHideOrUnload);
+    const handlePageHide = (e: PageTransitionEvent) => {
+      if (!e.persisted) {
+        markParticipantLeftBestEffort(true);
+      }
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('pagehide', handlePageHide);
 
     const init = async () => {
       let roomSnap;
@@ -327,16 +387,24 @@ export function useWatchParty({
       }
 
       if (cancelled) return;
-      if (!roomSnap.exists() || roomSnap.data()?.active === false) {
+      if (!roomSnap.exists()) {
         setJoinError('Room not found.');
         return;
       }
 
       const initialRoomData = roomSnap.data();
+      if (initialRoomData.status === 'ended' || initialRoomData.active === false) {
+        setJoinError('This room has ended.');
+        return;
+      }
+
       const maxParticipants =
         typeof initialRoomData.maxParticipants === 'number' && initialRoomData.maxParticipants > 0
           ? initialRoomData.maxParticipants
           : MAX_ROOM_PARTICIPANTS;
+
+      let existingSelfDoc = false;
+      let totalParticipantsAfterJoin = 1;
 
       try {
         const existingSnap = await getDocs(collection(db, 'rooms', roomId, 'participants'));
@@ -346,12 +414,19 @@ export function useWatchParty({
           setJoinError('Room is full');
           return;
         }
+        existingSelfDoc = existingSnap.docs.some((d) => d.id === participantId);
+        totalParticipantsAfterJoin = existingSelfDoc
+          ? existingSnap.size
+          : existingSnap.size + 1;
       } catch {
         // Proceed if participant pre-check is temporarily unavailable
       }
 
       const amHost = initialRoomData.hostId === participantId;
+      const role: ParticipantRole = amHost ? 'host' : 'guest';
       const initialMode: WatchMode = initialRoomData.mode === 'youtube' ? 'youtube' : 'file';
+      const initialStatus: RoomStatus =
+        initialRoomData.status === 'ended' ? 'ended' : 'active';
       const initialPlayback = parsePlayback(initialRoomData.playback);
       const initialYtPlayback = parseYouTubePlayback(initialRoomData.ytPlayback);
 
@@ -366,6 +441,7 @@ export function useWatchParty({
       const seedState: RoomState = {
         roomId,
         hostId: typeof initialRoomData.hostId === 'string' ? initialRoomData.hostId : participantId,
+        status: initialStatus,
         mode: initialMode,
         participants: [],
         playback: initialPlayback,
@@ -375,16 +451,44 @@ export function useWatchParty({
       roomStateRef.current = seedState;
       setRoomState(seedState);
 
+      const cleanName = displayNameRef.current.trim().slice(0, 32) || 'Guest';
+
       try {
-        await setDoc(participantDocRef, {
-          id: participantId,
-          name: displayNameRef.current.trim().slice(0, 32) || 'Guest',
-          isHost: amHost,
-          joinedAt: Date.now(),
-          lastSeen: serverTimestamp(),
-          fileInfo: localFileInfoRef.current,
-          adPlaying: false,
-        });
+        if (existingSelfDoc) {
+          // Rejoin / refresh: preserve original joinedAt, update lastJoinedAt, reset leftAt, increment joinCount
+          await updateDoc(participantDocRef, {
+            clientId: participantId,
+            name: cleanName,
+            role,
+            isHost: amHost,
+            lastJoinedAt: serverTimestamp(),
+            lastSeenAt: serverTimestamp(),
+            lastSeen: serverTimestamp(),
+            leftAt: null,
+            isOnline: true,
+            joinCount: increment(1),
+            fileInfo: localFileInfoRef.current,
+            adPlaying: false,
+          });
+        } else {
+          await setDoc(participantDocRef, {
+            id: participantId,
+            clientId: participantId,
+            name: cleanName,
+            role,
+            isHost: amHost,
+            joinedAt: serverTimestamp(),
+            lastJoinedAt: serverTimestamp(),
+            lastSeenAt: serverTimestamp(),
+            lastSeen: serverTimestamp(),
+            leftAt: null,
+            isOnline: true,
+            joinCount: 1,
+            fileInfo: localFileInfoRef.current,
+            adPlaying: false,
+          });
+        }
+        joinedSuccessfullyRef.current = true;
       } catch (err) {
         if (!cancelled) {
           setJoinError(formatFirebaseError(err, 'Unable to join this room.'));
@@ -393,14 +497,25 @@ export function useWatchParty({
       }
 
       if (cancelled) {
-        removeParticipantBestEffort(true);
+        markParticipantLeftBestEffort(true);
         return;
       }
 
+      // Update room document participantCount and lastActivityAt when someone enters
+      updateDoc(roomDocRef, {
+        participantCount: totalParticipantsAfterJoin,
+        lastActivityAt: serverTimestamp(),
+      }).catch(() => {});
+
       setConnectionStatus('connected');
 
+      // 30-second heartbeat updating lastSeenAt
       heartbeatTimer = setInterval(() => {
-        updateDoc(participantDocRef, { lastSeen: serverTimestamp() })
+        updateDoc(participantDocRef, {
+          lastSeenAt: serverTimestamp(),
+          lastSeen: serverTimestamp(),
+          isOnline: true,
+        })
           .then(() => {
             if (!cancelled && navigator.onLine) {
               setConnectionStatus('connected');
@@ -415,21 +530,19 @@ export function useWatchParty({
 
       const reconcileParticipants = (rawList: Participant[], isCommittedSnapshot = true) => {
         const selfDoc = rawList.find((p) => p.id === participantId);
-        if (
-          isCommittedSnapshot &&
-          selfDoc &&
-          typeof selfDoc.lastSeen === 'number' &&
-          selfDoc.lastSeen > 0
-        ) {
-          serverClockOffsetRef.current = selfDoc.lastSeen - Date.now();
+        const selfPing = selfDoc?.lastSeenAt ?? selfDoc?.lastSeen;
+        if (isCommittedSnapshot && selfPing && selfPing > 0) {
+          serverClockOffsetRef.current = selfPing - Date.now();
         }
         const serverNow = Date.now() + serverClockOffsetRef.current;
         rawParticipantsRef.current = rawList;
 
         const activeParticipants = rawList.filter((p) => {
           if (p.id === participantId) return true;
-          if (typeof p.lastSeen === 'number' && p.lastSeen > 0) {
-            return serverNow - p.lastSeen <= STALE_PARTICIPANT_MS;
+          if (!p.isOnline) return false;
+          const refTime = p.lastSeenAt ?? p.lastSeen ?? p.lastJoinedAt;
+          if (typeof refTime === 'number' && refTime > 0) {
+            return serverNow - refTime <= STALE_PARTICIPANT_MS;
           }
           return true;
         });
@@ -444,13 +557,14 @@ export function useWatchParty({
           nextHostId = promoted.id;
           if (promoted.id === participantId) {
             updateDoc(roomDocRef, { hostId: participantId }).catch(() => {});
-            updateDoc(participantDocRef, { isHost: true }).catch(() => {});
+            updateDoc(participantDocRef, { role: 'host', isHost: true }).catch(() => {});
           }
         }
 
         const normalizedParticipants = activeParticipants.map((p) => ({
           ...p,
           isHost: p.id === nextHostId,
+          role: (p.id === nextHostId ? 'host' : p.role) as ParticipantRole,
         }));
 
         const next: RoomState = {
@@ -472,8 +586,13 @@ export function useWatchParty({
       const unsubRoom = onSnapshot(
         roomDocRef,
         (snap) => {
-          if (!snap.exists() || snap.data()?.active === false) {
+          if (!snap.exists()) {
             setJoinError('Room not found.');
+            return;
+          }
+          const rawRoom = snap.data({ serverTimestamps: 'estimate' });
+          if (rawRoom?.status === 'ended' || rawRoom?.active === false) {
+            setJoinError('This room has ended.');
             return;
           }
           setConnectionStatus(navigator.onLine ? 'connected' : 'reconnecting');
@@ -483,19 +602,20 @@ export function useWatchParty({
             return;
           }
 
-          const data = snap.data({ serverTimestamps: 'estimate' });
           const base = roomStateRef.current || seedState;
-          const nextHostId = typeof data.hostId === 'string' ? data.hostId : base.hostId;
-          const nextMode: WatchMode = data.mode === 'youtube' ? 'youtube' : 'file';
+          const nextHostId = typeof rawRoom.hostId === 'string' ? rawRoom.hostId : base.hostId;
+          const nextMode: WatchMode = rawRoom.mode === 'youtube' ? 'youtube' : 'file';
+          const nextStatus: RoomStatus = rawRoom.status === 'ended' ? 'ended' : 'active';
           const modeUpdatedBy =
-            typeof data.modeUpdatedBy === 'string' ? data.modeUpdatedBy : '';
+            typeof rawRoom.modeUpdatedBy === 'string' ? rawRoom.modeUpdatedBy : '';
           const modeUpdatedByName =
-            typeof data.modeUpdatedByName === 'string' ? data.modeUpdatedByName : 'Partner';
+            typeof rawRoom.modeUpdatedByName === 'string' ? rawRoom.modeUpdatedByName : 'Partner';
 
           const partnerCount = base.participants.filter((p) => p.id !== participantId).length;
 
           // Check mode switch
-          let changed = nextHostId !== base.hostId || nextMode !== base.mode;
+          let changed =
+            nextHostId !== base.hostId || nextMode !== base.mode || nextStatus !== base.status;
           if (nextMode !== base.mode && modeUpdatedBy && modeUpdatedBy !== participantId) {
             const actorLabel = partnerCount > 1 ? modeUpdatedByName : 'Partner';
             showToast(
@@ -507,7 +627,7 @@ export function useWatchParty({
 
           // Check File Mode playback update
           let resolvedPlayback = base.playback;
-          const nextPlayback = parsePlayback(data.playback);
+          const nextPlayback = parsePlayback(rawRoom.playback);
           if (nextPlayback.updatedBy && nextPlayback.updatedBy === participantId) {
             seenUpdateIdsRef.current.add(nextPlayback.updateId);
             if (nextPlayback.seq >= lastAppliedSeqRef.current) {
@@ -552,7 +672,7 @@ export function useWatchParty({
 
           // Check YouTube Mode playback update
           let resolvedYtPlayback = base.ytPlayback;
-          const nextYtPlayback = parseYouTubePlayback(data.ytPlayback);
+          const nextYtPlayback = parseYouTubePlayback(rawRoom.ytPlayback);
           if (nextYtPlayback.updatedBy && nextYtPlayback.updatedBy === participantId) {
             seenYtUpdateIdsRef.current.add(nextYtPlayback.updateId);
             if (nextYtPlayback.seq >= lastAppliedYtSeqRef.current) {
@@ -602,6 +722,7 @@ export function useWatchParty({
           const next: RoomState = {
             ...base,
             hostId: nextHostId,
+            status: nextStatus,
             mode: nextMode,
             playback: resolvedPlayback,
             ytPlayback: resolvedYtPlayback,
@@ -624,15 +745,32 @@ export function useWatchParty({
           setConnectionStatus(navigator.onLine ? 'connected' : 'reconnecting');
           const rawList: Participant[] = snap.docs.map((d) => {
             const raw = d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
-            const parsedLastSeen = parseTimestampMs(raw.lastSeen);
+            const joinedAtMs = parseTimestampMs(raw.joinedAt) ?? Date.now();
+            const lastJoinedAtMs = parseTimestampMs(raw.lastJoinedAt) ?? joinedAtMs;
+            const lastSeenAtMs =
+              parseTimestampMs(raw.lastSeenAt) ??
+              parseTimestampMs(raw.lastSeen) ??
+              (d.id === participantId ? Date.now() + serverClockOffsetRef.current : undefined);
+            const leftAtMs = parseTimestampMs(raw.leftAt);
+            const parsedRole: ParticipantRole =
+              raw.role === 'host' || raw.isHost ? 'host' : 'guest';
+
             return {
               id: d.id,
+              clientId: typeof raw.clientId === 'string' ? raw.clientId : d.id,
               name: typeof raw.name === 'string' ? raw.name : 'Guest',
-              isHost: Boolean(raw.isHost),
-              joinedAt: typeof raw.joinedAt === 'number' ? raw.joinedAt : Date.now(),
-              lastSeen:
-                parsedLastSeen ??
-                (d.id === participantId ? Date.now() + serverClockOffsetRef.current : undefined),
+              role: parsedRole,
+              isHost: parsedRole === 'host',
+              joinedAt: joinedAtMs,
+              lastJoinedAt: lastJoinedAtMs,
+              lastSeenAt: lastSeenAtMs,
+              lastSeen: lastSeenAtMs,
+              leftAt: leftAtMs,
+              isOnline: raw.isOnline !== false,
+              joinCount:
+                typeof raw.joinCount === 'number' && Number.isFinite(raw.joinCount)
+                  ? raw.joinCount
+                  : 1,
               fileInfo: parseFileInfo(raw.fileInfo),
               adPlaying: Boolean(raw.adPlaying),
             };
@@ -646,20 +784,30 @@ export function useWatchParty({
 
       const messagesQuery = query(
         collection(db, 'rooms', roomId, 'messages'),
-        orderBy('timestamp', 'asc'),
-        limitToLast(150)
+        orderBy('createdAt', 'asc'),
+        limitToLast(250)
       );
       const unsubMessages = onSnapshot(
         messagesQuery,
         (snap) => {
           const nextMessages: ChatMessage[] = snap.docs.map((d) => {
-            const m = d.data() as Omit<ChatMessage, 'id'>;
+            const m = d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
+            const senderClientId =
+              typeof m.senderClientId === 'string'
+                ? m.senderClientId
+                : typeof m.senderId === 'string'
+                  ? m.senderId
+                  : '';
+            const createdMs =
+              parseTimestampMs(m.createdAt) ??
+              (typeof m.timestamp === 'number' ? m.timestamp : Date.now());
             return {
               id: d.id,
-              senderId: m.senderId,
-              senderName: m.senderName,
-              text: m.text,
-              timestamp: typeof m.timestamp === 'number' ? m.timestamp : Date.now(),
+              senderId: senderClientId,
+              senderClientId,
+              senderName: typeof m.senderName === 'string' ? m.senderName : 'Guest',
+              text: typeof m.text === 'string' ? m.text : '',
+              timestamp: createdMs,
             };
           });
 
@@ -671,7 +819,7 @@ export function useWatchParty({
             for (const m of nextMessages) {
               if (!seenMessageIdsRef.current.has(m.id)) {
                 seenMessageIdsRef.current.add(m.id);
-                if (!isChatVisibleRef.current && m.senderId !== participantId) {
+                if (!isChatVisibleRef.current && m.senderClientId !== participantId) {
                   newUnread += 1;
                 }
               }
@@ -698,8 +846,8 @@ export function useWatchParty({
 
     return () => {
       cancelled = true;
-      window.removeEventListener('beforeunload', handlePageHideOrUnload);
-      window.removeEventListener('pagehide', handlePageHideOrUnload);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('pagehide', handlePageHide);
       cleanupAll();
     };
   }, [roomId, participantId, showToast]);
@@ -710,6 +858,7 @@ export function useWatchParty({
       try {
         await updateDoc(doc(db, 'rooms', roomId, 'participants', participantId), {
           fileInfo,
+          lastSeenAt: serverTimestamp(),
           lastSeen: serverTimestamp(),
         });
       } catch (err) {
@@ -726,6 +875,7 @@ export function useWatchParty({
       try {
         await updateDoc(doc(db, 'rooms', roomId, 'participants', participantId), {
           adPlaying,
+          lastSeenAt: serverTimestamp(),
           lastSeen: serverTimestamp(),
         });
       } catch {
@@ -749,7 +899,6 @@ export function useWatchParty({
         setRoomState(nextLocalState);
       }
 
-      // Reset mode-specific participant flags cleanly
       if (nextMode === 'youtube' && localFileInfoRef.current !== null) {
         localFileInfoRef.current = null;
         updateDoc(doc(db, 'rooms', roomId, 'participants', participantId), {
@@ -768,6 +917,7 @@ export function useWatchParty({
           mode: nextMode,
           modeUpdatedBy: participantId,
           modeUpdatedByName: cleanName,
+          lastActivityAt: serverTimestamp(),
         });
       } catch (err) {
         setNotice(formatFirebaseError(err, 'Unable to switch watch mode right now.'));
@@ -798,7 +948,6 @@ export function useWatchParty({
       lastAppliedSeqRef.current = nextSeq;
       lastAppliedUpdatedAtRef.current = estimatedServerNow;
 
-      // Optimistically update local UI playback state immediately
       if (roomStateRef.current) {
         const nextLocalState: RoomState = {
           ...roomStateRef.current,
@@ -820,6 +969,7 @@ export function useWatchParty({
 
       try {
         await updateDoc(doc(db, 'rooms', roomId), {
+          lastActivityAt: serverTimestamp(),
           playback: {
             action,
             currentTime: clampedTime,
@@ -884,6 +1034,7 @@ export function useWatchParty({
 
       try {
         await updateDoc(doc(db, 'rooms', roomId), {
+          lastActivityAt: serverTimestamp(),
           ytPlayback: {
             action,
             videoId: payload.videoId,
@@ -908,14 +1059,17 @@ export function useWatchParty({
     async (text: string) => {
       const trimmed = text.trim().slice(0, 1000);
       if (!trimmed) return;
+      const cleanName = displayNameRef.current.trim().slice(0, 32) || 'Guest';
       try {
         await addDoc(collection(db, 'rooms', roomId, 'messages'), {
-          senderId: participantId,
-          senderName: displayNameRef.current.trim().slice(0, 32) || 'Guest',
           text: trimmed,
-          timestamp: Date.now(),
+          senderName: cleanName,
+          senderClientId: participantId,
           createdAt: serverTimestamp(),
         });
+        updateDoc(doc(db, 'rooms', roomId), {
+          lastActivityAt: serverTimestamp(),
+        }).catch(() => {});
       } catch (err) {
         setNotice(formatFirebaseError(err, 'Failed to send chat message.'));
       }
@@ -924,10 +1078,35 @@ export function useWatchParty({
   );
 
   const leaveRoom = useCallback(async () => {
-    if (cleanedUpRef.current) return;
-    cleanedUpRef.current = true;
+    if (leftExplicitlyRef.current) return;
+    leftExplicitlyRef.current = true;
+    const roomDocRef = doc(db, 'rooms', roomId);
+    const participantDocRef = doc(db, 'rooms', roomId, 'participants', participantId);
+
     try {
-      await deleteDoc(doc(db, 'rooms', roomId, 'participants', participantId));
+      await updateDoc(participantDocRef, {
+        isOnline: false,
+        leftAt: serverTimestamp(),
+        lastSeenAt: serverTimestamp(),
+        lastSeen: serverTimestamp(),
+        adPlaying: false,
+      });
+
+      const participantsSnap = await getDocs(collection(db, 'rooms', roomId, 'participants'));
+      const remainingOnlineCount = countActiveParticipants(participantsSnap.docs, participantId);
+
+      if (remainingOnlineCount === 0) {
+        await updateDoc(roomDocRef, {
+          status: 'ended',
+          endedAt: serverTimestamp(),
+          lastActivityAt: serverTimestamp(),
+          active: false,
+        });
+      } else {
+        await updateDoc(roomDocRef, {
+          lastActivityAt: serverTimestamp(),
+        });
+      }
     } catch {
       // ignore cleanup error
     }

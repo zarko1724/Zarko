@@ -22,7 +22,17 @@ import type {
   PlaybackAction,
   PlaybackState,
 } from '../../shared/types';
+import {
+  formatHeightAsQualityLabel,
+  getSavedCaptionPreference,
+  getSavedQualityPreference,
+  resolvePreferredQualityOption,
+  saveCaptionPreference,
+  saveQualityPreference,
+  type QualityOption,
+} from '../lib/playerPreferences';
 import { ChatPanel } from './ChatPanel';
+import { PlayerExtraControls } from './PlayerExtraControls';
 
 interface VideoStageProps {
   participantId: string;
@@ -109,6 +119,19 @@ function unlockOrientation(): void {
   }
 }
 
+function getSubtitleTracks(video: HTMLVideoElement): TextTrack[] {
+  const list = video.textTracks;
+  if (!list || list.length === 0) return [];
+  const tracks: TextTrack[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const t = list[i];
+    if (t && (t.kind === 'subtitles' || t.kind === 'captions' || !t.kind)) {
+      tracks.push(t);
+    }
+  }
+  return tracks;
+}
+
 export const VideoStage: React.FC<VideoStageProps> = ({
   participantId,
   bothReady,
@@ -145,6 +168,11 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   const partnerToastRef = useRef<string | null>(partnerToast);
   const isFullscreenChatOpenRef = useRef(isFullscreenChatOpen);
 
+  // Local captions & quality state refs
+  const isQualityMenuOpenRef = useRef(false);
+  const captionsEnabledRef = useRef<boolean>(getSavedCaptionPreference() ?? false);
+  const userToggledCaptionsRef = useRef(false);
+
   // Single timer ref for fullscreen controls auto-hide
   const controlsAutoHideTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -167,6 +195,16 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   const [fullscreenControlsVisible, setFullscreenControlsVisible] = useState(true);
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
 
+  // Captions & quality state (purely local, never synced to Firestore)
+  const [captionsEnabled, setCaptionsEnabled] = useState<boolean>(
+    () => getSavedCaptionPreference() ?? false
+  );
+  const [captionsAvailable, setCaptionsAvailable] = useState(false);
+  const [qualityOptions, setQualityOptions] = useState<QualityOption[]>([]);
+  const [selectedQualityId, setSelectedQualityId] = useState<string>('auto');
+  const [activeQualityLabel, setActiveQualityLabel] = useState<string | null>(null);
+  const [isQualityMenuOpen, setIsQualityMenuOpen] = useState(false);
+
   const isFullscreen = isNativeFullscreen || isPseudoFullscreen;
 
   participantIdRef.current = participantId;
@@ -174,6 +212,8 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   playbackRef.current = playback;
   partnerToastRef.current = partnerToast;
   isFullscreenChatOpenRef.current = isFullscreenChatOpen;
+  isQualityMenuOpenRef.current = isQualityMenuOpen;
+  captionsEnabledRef.current = captionsEnabled;
 
   // Helper: clear single controls auto-hide timer
   const clearControlsAutoHide = useCallback(() => {
@@ -191,7 +231,8 @@ export const VideoStage: React.FC<VideoStageProps> = ({
       if (
         isDraggingSeekRef.current ||
         Boolean(partnerToastRef.current) ||
-        isFullscreenChatOpenRef.current
+        isFullscreenChatOpenRef.current ||
+        isQualityMenuOpenRef.current
       ) {
         scheduleControlsAutoHide();
         return;
@@ -218,10 +259,10 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     }
   }, [isFullscreen, onFullscreenChange, scheduleControlsAutoHide, clearControlsAutoHide]);
 
-  // Keep controls visible while partner toast or fullscreen chat is active; start 5s countdown once dismissed
+  // Keep controls visible while partner toast, fullscreen chat, or quality menu is active; start 5s countdown once dismissed
   useEffect(() => {
     if (!isFullscreen) return;
-    if (partnerToast || isFullscreenChatOpen) {
+    if (partnerToast || isFullscreenChatOpen || isQualityMenuOpen) {
       if (fullscreenControlsVisible) {
         scheduleControlsAutoHide();
       }
@@ -231,6 +272,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   }, [
     partnerToast,
     isFullscreenChatOpen,
+    isQualityMenuOpen,
     isFullscreen,
     fullscreenControlsVisible,
     scheduleControlsAutoHide,
@@ -418,6 +460,61 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     video.muted = muted;
   }, [volume, muted, selectedFile]);
 
+  const syncLocalVideoTracksAndQuality = useCallback((video: HTMLVideoElement) => {
+    // 1. Embedded subtitle / caption tracks
+    const subtitleTracks = getSubtitleTracks(video);
+    const hasTracks = subtitleTracks.length > 0;
+    setCaptionsAvailable(hasTracks);
+
+    let effectiveEnabled = captionsEnabledRef.current;
+    if (!userToggledCaptionsRef.current) {
+      const savedCap = getSavedCaptionPreference();
+      effectiveEnabled = hasTracks ? (savedCap !== null ? savedCap : true) : false;
+      captionsEnabledRef.current = effectiveEnabled;
+      setCaptionsEnabled(effectiveEnabled);
+    }
+
+    for (const track of subtitleTracks) {
+      track.mode = effectiveEnabled ? 'showing' : 'hidden';
+    }
+
+    // 2. Actual source resolution rendition (no fabricated bitrate steps)
+    if (video.videoHeight > 0) {
+      const sourceLabel = formatHeightAsQualityLabel(video.videoHeight);
+      const options: QualityOption[] = [
+        { id: 'source', label: sourceLabel, height: video.videoHeight },
+      ];
+      setQualityOptions(options);
+      setActiveQualityLabel(sourceLabel);
+
+      const savedQual = getSavedQualityPreference();
+      if (savedQual) {
+        const match = resolvePreferredQualityOption(options, savedQual);
+        setSelectedQualityId(match ? match.id : 'auto');
+      } else {
+        setSelectedQualityId('auto');
+      }
+    }
+  }, []);
+
+  // Listen for asynchronously populated textTracks on the current local video element
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !selectedFile) return;
+
+    const textTracks = video.textTracks;
+    const handleTracksChange = () => {
+      syncLocalVideoTracksAndQuality(video);
+    };
+
+    textTracks?.addEventListener?.('addtrack', handleTracksChange);
+    textTracks?.addEventListener?.('removetrack', handleTracksChange);
+    return () => {
+      textTracks?.removeEventListener?.('addtrack', handleTracksChange);
+      textTracks?.removeEventListener?.('removetrack', handleTracksChange);
+    };
+  }, [selectedFile, syncLocalVideoTracksAndQuality]);
+
   const handleChooseFileClick = () => {
     fileInputRef.current?.click();
   };
@@ -431,8 +528,13 @@ export const VideoStage: React.FC<VideoStageProps> = ({
       URL.revokeObjectURL(selectedFile.url);
     }
 
-    const objUrl = URL.createObjectURL(file);
-    setSelectedFile({ name: file.name, size: file.size, url: objUrl });
+    userToggledCaptionsRef.current = false;
+    setCaptionsAvailable(false);
+    setQualityOptions([]);
+    setSelectedQualityId('auto');
+    setActiveQualityLabel(null);
+    setIsQualityMenuOpen(false);
+    setSelectedFile({ name: file.name, size: file.size, url: URL.createObjectURL(file) });
     setLocalReady(false);
     setLocalIsPlaying(false);
     setVideoError(null);
@@ -449,6 +551,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     setDuration(dur);
     setLocalReady(true);
     setVideoError(null);
+    syncLocalVideoTracksAndQuality(video);
 
     void onReportLocalFile({
       name: selectedFile.name,
@@ -662,7 +765,38 @@ export const VideoStage: React.FC<VideoStageProps> = ({
       .catch(() => setAutoplayBlocked(true));
   };
 
+  const handleToggleCaptions = useCallback(() => {
+    notifyControlsInteraction();
+    const next = !captionsEnabledRef.current;
+    captionsEnabledRef.current = next;
+    userToggledCaptionsRef.current = true;
+    setCaptionsEnabled(next);
+    saveCaptionPreference(next);
+
+    const video = videoRef.current;
+    if (!video) return;
+
+    const subtitleTracks = getSubtitleTracks(video);
+    for (const track of subtitleTracks) {
+      track.mode = next ? 'showing' : 'hidden';
+    }
+  }, [notifyControlsInteraction]);
+
+  const handleSelectQuality = useCallback(
+    (option: QualityOption) => {
+      notifyControlsInteraction();
+      setSelectedQualityId(option.id);
+      if (option.id === 'auto') {
+        saveQualityPreference(null);
+      } else {
+        saveQualityPreference(option.label);
+      }
+    },
+    [notifyControlsInteraction]
+  );
+
   const toggleFullscreen = useCallback(async () => {
+    setIsQualityMenuOpen(false);
     const el = stageRef.current as WebkitFullscreenElement | null;
     if (!el) return;
 
@@ -1002,7 +1136,9 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               notifyControlsInteraction();
             }}
             onPointerDown={() => notifyControlsInteraction()}
-            className={`absolute bottom-0 inset-x-0 z-30 w-full bg-gradient-to-t from-black/90 via-black/65 to-transparent pt-8 pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] flex flex-col gap-1.5 transition-opacity duration-300 ${
+            className={`absolute bottom-0 inset-x-0 ${
+              isQualityMenuOpen ? 'z-40' : 'z-30'
+            } w-full bg-gradient-to-t from-black/90 via-black/65 to-transparent pt-8 pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] flex flex-col gap-1.5 transition-opacity duration-300 ${
               fullscreenControlsVisible
                 ? 'opacity-100 pointer-events-auto'
                 : 'opacity-0 pointer-events-none'
@@ -1053,7 +1189,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             </div>
 
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto">
+              <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto min-w-0">
                 <button
                   type="button"
                   onClick={handlePlayPause}
@@ -1160,6 +1296,20 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                   className="zarko-range hidden sm:block w-16 md:w-20"
                 />
 
+                <PlayerExtraControls
+                  captionsEnabled={captionsEnabled}
+                  captionsAvailable={captionsAvailable}
+                  onToggleCaptions={handleToggleCaptions}
+                  selectedQualityId={selectedQualityId}
+                  activeQualityLabel={activeQualityLabel}
+                  qualityOptions={qualityOptions}
+                  onSelectQuality={handleSelectQuality}
+                  isMenuOpen={isQualityMenuOpen}
+                  onMenuOpenChange={setIsQualityMenuOpen}
+                  variant="fullscreen"
+                  onInteract={notifyControlsInteraction}
+                />
+
                 <button
                   type="button"
                   onClick={() => void toggleFullscreen()}
@@ -1176,7 +1326,11 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
       {/* Normal-mode Synced Cinema Transport Bar (hidden in fullscreen) */}
       {!isFullscreen && (
-        <div className="z-20 w-full bg-[#2A2D2C]/95 border-t border-[#CBCFCD]/15 px-2.5 sm:px-4 py-2 flex flex-col gap-1.5 shrink-0">
+        <div
+          className={`${
+            isQualityMenuOpen ? 'z-40' : 'z-30'
+          } w-full bg-[#2A2D2C]/95 border-t border-[#CBCFCD]/15 px-2.5 sm:px-4 py-2 flex flex-col gap-1.5 shrink-0`}
+        >
           {/* Progress Bar */}
           <div className="flex items-center gap-2.5">
             <span className="text-[11px] font-mono-tabular text-[#CBCFCD]/85 whitespace-nowrap shrink-0">
@@ -1222,7 +1376,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
           {/* Transport Action Buttons */}
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto">
+            <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto min-w-0">
               <button
                 type="button"
                 onClick={handlePlayPause}
@@ -1298,7 +1452,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               </button>
             </div>
 
-            {/* Local-only Volume & Fullscreen */}
+            {/* Local-only Volume, Captions, Quality & Fullscreen */}
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               <button
                 type="button"
@@ -1326,6 +1480,19 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 }}
                 aria-label="Volume"
                 className="zarko-range hidden sm:block w-16 md:w-20"
+              />
+
+              <PlayerExtraControls
+                captionsEnabled={captionsEnabled}
+                captionsAvailable={captionsAvailable}
+                onToggleCaptions={handleToggleCaptions}
+                selectedQualityId={selectedQualityId}
+                activeQualityLabel={activeQualityLabel}
+                qualityOptions={qualityOptions}
+                onSelectQuality={handleSelectQuality}
+                isMenuOpen={isQualityMenuOpen}
+                onMenuOpenChange={setIsQualityMenuOpen}
+                variant="normal"
               />
 
               <button

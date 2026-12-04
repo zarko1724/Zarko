@@ -11,9 +11,10 @@ import { db } from './firebase';
 
 const ROOM_CODE_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 const ROOM_ID_REGEX = /^[a-zA-Z0-9_-]{3,32}$/;
+const CLIENT_ID_STORAGE_KEY = 'zarko_studio_client_id';
 
 export const MAX_ROOM_PARTICIPANTS = 2;
-const STALE_JOIN_CHECK_MS = 60_000;
+const STALE_JOIN_CHECK_MS = 90_000;
 
 export function isValidRoomId(roomId: string): boolean {
   return ROOM_ID_REGEX.test(roomId.trim());
@@ -53,10 +54,31 @@ export function extractRoomCode(input: string): string {
 }
 
 export function generateParticipantId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
+  if (typeof window !== 'undefined') {
+    try {
+      const existing = window.localStorage.getItem(CLIENT_ID_STORAGE_KEY);
+      if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
+        return existing;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
   }
-  return `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+
+  const created =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(CLIENT_ID_STORAGE_KEY, created);
+    } catch {
+      // Ignore storage write errors
+    }
+  }
+
+  return created;
 }
 
 function randomRoomCode(length = 6): string {
@@ -98,9 +120,14 @@ export function countActiveParticipants(
   for (const d of docs) {
     if (excludeId && d.id === excludeId) continue;
     const raw = d.data();
+    // Respect explicit offline / left status
+    if (raw.isOnline === false) continue;
+
+    const lastSeenAtMs = parseFirestoreMillis(raw.lastSeenAt);
     const lastSeenMs = parseFirestoreMillis(raw.lastSeen);
+    const lastJoinedMs = parseFirestoreMillis(raw.lastJoinedAt);
     const joinedAtMs = parseFirestoreMillis(raw.joinedAt);
-    const referenceMs = lastSeenMs ?? joinedAtMs;
+    const referenceMs = lastSeenAtMs ?? lastSeenMs ?? lastJoinedMs ?? joinedAtMs;
     if (referenceMs === null || now - referenceMs <= STALE_JOIN_CHECK_MS) {
       count += 1;
     }
@@ -126,6 +153,10 @@ export async function createFirestoreRoom(
     hostName: cleanHostName,
     hostId,
     createdAt: serverTimestamp(),
+    lastActivityAt: serverTimestamp(),
+    participantCount: 0,
+    status: 'active',
+    endedAt: null,
     active: true,
     maxParticipants: MAX_ROOM_PARTICIPANTS,
     mode: 'file',
@@ -157,9 +188,13 @@ export async function createFirestoreRoom(
   return { roomId, hostId };
 }
 
-export async function checkRoomExists(roomId: string): Promise<{
+export async function checkRoomExists(
+  roomId: string,
+  excludeClientId?: string
+): Promise<{
   exists: boolean;
   active: boolean;
+  ended: boolean;
   isFull: boolean;
   maxParticipants: number;
   hostId?: string;
@@ -167,14 +202,27 @@ export async function checkRoomExists(roomId: string): Promise<{
 }> {
   const trimmed = roomId.trim();
   if (!isValidRoomId(trimmed)) {
-    return { exists: false, active: false, isFull: false, maxParticipants: MAX_ROOM_PARTICIPANTS };
+    return {
+      exists: false,
+      active: false,
+      ended: false,
+      isFull: false,
+      maxParticipants: MAX_ROOM_PARTICIPANTS,
+    };
   }
   const snap = await getDoc(doc(db, 'rooms', trimmed));
   if (!snap.exists()) {
-    return { exists: false, active: false, isFull: false, maxParticipants: MAX_ROOM_PARTICIPANTS };
+    return {
+      exists: false,
+      active: false,
+      ended: false,
+      isFull: false,
+      maxParticipants: MAX_ROOM_PARTICIPANTS,
+    };
   }
   const data = snap.data();
-  const active = data.active !== false;
+  const ended = data.status === 'ended' || data.active === false;
+  const active = !ended;
   const maxParticipants =
     typeof data.maxParticipants === 'number' && data.maxParticipants > 0
       ? data.maxParticipants
@@ -184,7 +232,7 @@ export async function checkRoomExists(roomId: string): Promise<{
   if (active) {
     try {
       const participantsSnap = await getDocs(collection(db, 'rooms', trimmed, 'participants'));
-      const activeCount = countActiveParticipants(participantsSnap.docs);
+      const activeCount = countActiveParticipants(participantsSnap.docs, excludeClientId);
       isFull = activeCount >= maxParticipants;
     } catch {
       isFull = false;
@@ -194,6 +242,7 @@ export async function checkRoomExists(roomId: string): Promise<{
   return {
     exists: true,
     active,
+    ended,
     isFull,
     maxParticipants,
     hostId: typeof data.hostId === 'string' ? data.hostId : undefined,

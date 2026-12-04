@@ -1,0 +1,82 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function roomExists(roomId) {
+      return exists(/databases/$(database)/documents/rooms/$(roomId));
+    }
+
+    match /rooms/{roomId} {
+      // Allow reading a specific room by ID, but block listing all rooms at once
+      allow get: if true;
+      allow list: if false;
+
+      // Allow creating a room with valid initial metadata (no sensitive user data)
+      allow create: if request.resource.data.hostName is string
+        && request.resource.data.hostName.size() > 0
+        && request.resource.data.hostName.size() <= 32
+        && request.resource.data.hostId is string
+        && request.resource.data.hostId.size() > 0
+        && request.resource.data.status == 'active'
+        && request.resource.data.createdAt == request.time;
+
+      // Allow updating room playback, mode, counts, activity, or ending status
+      allow update: if resource != null
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.hostId is string;
+
+      // Never delete rooms from the client
+      allow delete: if false;
+
+      // Participants sub-collection (document ID must equal clientId)
+      match /participants/{participantId} {
+        allow read: if roomExists(roomId);
+
+        allow create: if roomExists(roomId)
+          && request.resource.data.clientId == participantId
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+          && request.resource.data.name.size() <= 32
+          && request.resource.data.role in ['host', 'guest']
+          && request.resource.data.isOnline is bool
+          && request.resource.data.joinCount is int
+          && request.resource.data.joinCount >= 1
+          && request.resource.data.joinedAt == request.time;
+
+        // Only allow updating the matching clientId participant doc; preserve original joinedAt
+        allow update: if roomExists(roomId)
+          && resource != null
+          && participantId == resource.data.clientId
+          && request.resource.data.clientId == resource.data.clientId
+          && request.resource.data.joinedAt == resource.data.joinedAt
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+          && request.resource.data.name.size() <= 32
+          && request.resource.data.role in ['host', 'guest']
+          && request.resource.data.isOnline is bool;
+
+        // Nobody can delete participants from the client
+        allow delete: if false;
+      }
+
+      // Messages sub-collection (permanent chat history)
+      match /messages/{messageId} {
+        allow read: if roomExists(roomId);
+
+        allow create: if roomExists(roomId)
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 1000
+          && request.resource.data.senderName is string
+          && request.resource.data.senderName.size() > 0
+          && request.resource.data.senderName.size() <= 32
+          && request.resource.data.senderClientId is string
+          && request.resource.data.senderClientId.size() > 0
+          && request.resource.data.createdAt == request.time;
+
+        // Messages are permanent and cannot be modified or deleted from the client
+        allow update, delete: if false;
+      }
+    }
+  }
+}

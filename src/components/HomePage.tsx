@@ -53,6 +53,8 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
     } catch (err) {
       if (err instanceof Error && err.message === 'Room not found') {
         setError('Room not found. Check the room code and try again.');
+      } else if (err instanceof Error && err.message === 'Room has ended') {
+        setError('This room has ended.');
       } else if (err instanceof Error && err.message === 'Room is full') {
         setError('Room is full.');
       } else {
@@ -242,12 +244,17 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
       </main>
 
       {/* Clean Matte Footer Metadata */}
-      <footer className="w-full max-w-5xl mx-auto flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs font-light text-[#0D0D0D]/65 py-2">
-        <span>Real-Time Sync</span>
-        <span aria-hidden="true">·</span>
-        <span>Local Movie Playback</span>
-        <span aria-hidden="true">·</span>
-        <span>Live Chat</span>
+      <footer className="w-full max-w-5xl mx-auto flex flex-col items-center gap-1.5 text-xs font-light text-[#0D0D0D]/65 py-2 text-center">
+        <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1">
+          <span>Real-Time Sync</span>
+          <span aria-hidden="true">·</span>
+          <span>Local Movie Playback</span>
+          <span aria-hidden="true">·</span>
+          <span>Live Chat</span>
+        </div>
+        <p className="text-[11px] text-[#0D0D0D]/55">
+          Room activity and chat messages are saved.
+        </p>
       </footer>
     </div>
   );
