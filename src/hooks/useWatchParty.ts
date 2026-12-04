@@ -23,6 +23,9 @@ import type {
   PlaybackAction,
   PlaybackState,
   RoomState,
+  WatchMode,
+  YouTubeAction,
+  YouTubePlaybackState,
 } from '../../shared/types';
 import { db, firebaseConfig, formatFirebaseError } from '../lib/firebase';
 import { countActiveParticipants, MAX_ROOM_PARTICIPANTS } from '../lib/roomService';
@@ -123,6 +126,42 @@ function parsePlayback(raw: unknown): PlaybackState {
   };
 }
 
+function parseYouTubePlayback(raw: unknown): YouTubePlaybackState {
+  const data = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const updatedAtMs = parseTimestampMs(data.updatedAt) ?? Date.now();
+  const rawAction = typeof data.action === 'string' ? data.action : 'init';
+  const action: YouTubeAction =
+    rawAction === 'load' ||
+    rawAction === 'play' ||
+    rawAction === 'pause' ||
+    rawAction === 'seek' ||
+    rawAction === 'rate' ||
+    rawAction === 'init'
+      ? rawAction
+      : 'seek';
+
+  return {
+    action,
+    videoId: typeof data.videoId === 'string' ? data.videoId : '',
+    currentTime:
+      typeof data.currentTime === 'number' && Number.isFinite(data.currentTime) && data.currentTime >= 0
+        ? data.currentTime
+        : 0,
+    isPlaying: Boolean(data.isPlaying),
+    playbackRate:
+      typeof data.playbackRate === 'number' &&
+      Number.isFinite(data.playbackRate) &&
+      data.playbackRate > 0
+        ? data.playbackRate
+        : 1,
+    updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : '',
+    updatedByName: typeof data.updatedByName === 'string' ? data.updatedByName : 'Partner',
+    updateId: typeof data.updateId === 'string' ? data.updateId : 'init',
+    updatedAt: updatedAtMs,
+    seq: typeof data.seq === 'number' && Number.isFinite(data.seq) ? data.seq : 0,
+  };
+}
+
 function parseFileInfo(raw: unknown): ParticipantFileInfo | null {
   if (!raw || typeof raw !== 'object') return null;
   const d = raw as Record<string, unknown>;
@@ -162,12 +201,21 @@ export function useWatchParty({
   const isChatVisibleRef = useRef(isChatVisible);
   const seenMessageIdsRef = useRef<Set<string>>(new Set());
   const initialMessagesLoadedRef = useRef(false);
+
+  // File mode playback tracking
   const seenUpdateIdsRef = useRef<Set<string>>(new Set());
   const lastAppliedSeqRef = useRef<number>(0);
   const lastAppliedUpdatedAtRef = useRef<number>(0);
+
+  // YouTube mode playback tracking
+  const seenYtUpdateIdsRef = useRef<Set<string>>(new Set());
+  const lastAppliedYtSeqRef = useRef<number>(0);
+  const lastAppliedYtUpdatedAtRef = useRef<number>(0);
+
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const cleanedUpRef = useRef(false);
   const localFileInfoRef = useRef<ParticipantFileInfo | null>(null);
+  const localAdPlayingRef = useRef<boolean>(false);
 
   isChatVisibleRef.current = isChatVisible;
 
@@ -216,9 +264,13 @@ export function useWatchParty({
     cleanedUpRef.current = false;
     seenMessageIdsRef.current.clear();
     seenUpdateIdsRef.current.clear();
+    seenYtUpdateIdsRef.current.clear();
     initialMessagesLoadedRef.current = false;
     lastAppliedSeqRef.current = 0;
     lastAppliedUpdatedAtRef.current = 0;
+    lastAppliedYtSeqRef.current = 0;
+    lastAppliedYtUpdatedAtRef.current = 0;
+    localAdPlayingRef.current = false;
 
     const unsubscribers: Unsubscribe[] = [];
     let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
@@ -299,16 +351,25 @@ export function useWatchParty({
       }
 
       const amHost = initialRoomData.hostId === participantId;
+      const initialMode: WatchMode = initialRoomData.mode === 'youtube' ? 'youtube' : 'file';
       const initialPlayback = parsePlayback(initialRoomData.playback);
+      const initialYtPlayback = parseYouTubePlayback(initialRoomData.ytPlayback);
+
       seenUpdateIdsRef.current.add(initialPlayback.updateId);
       lastAppliedSeqRef.current = initialPlayback.seq;
       lastAppliedUpdatedAtRef.current = initialPlayback.updatedAt;
 
+      seenYtUpdateIdsRef.current.add(initialYtPlayback.updateId);
+      lastAppliedYtSeqRef.current = initialYtPlayback.seq;
+      lastAppliedYtUpdatedAtRef.current = initialYtPlayback.updatedAt;
+
       const seedState: RoomState = {
         roomId,
         hostId: typeof initialRoomData.hostId === 'string' ? initialRoomData.hostId : participantId,
+        mode: initialMode,
         participants: [],
         playback: initialPlayback,
+        ytPlayback: initialYtPlayback,
         messages: [],
       };
       roomStateRef.current = seedState;
@@ -322,6 +383,7 @@ export function useWatchParty({
           joinedAt: Date.now(),
           lastSeen: serverTimestamp(),
           fileInfo: localFileInfoRef.current,
+          adPlaying: false,
         });
       } catch (err) {
         if (!cancelled) {
@@ -406,7 +468,7 @@ export function useWatchParty({
         }
       }, HEARTBEAT_INTERVAL_MS);
 
-      // ONE shared playback listener per room
+      // ONE shared room state listener per room (handles mode, file playback, and YouTube playback)
       const unsubRoom = onSnapshot(
         roomDocRef,
         (snap) => {
@@ -422,62 +484,127 @@ export function useWatchParty({
           }
 
           const data = snap.data({ serverTimestamps: 'estimate' });
-          const nextPlayback = parsePlayback(data.playback);
           const base = roomStateRef.current || seedState;
           const nextHostId = typeof data.hostId === 'string' ? data.hostId : base.hostId;
+          const nextMode: WatchMode = data.mode === 'youtube' ? 'youtube' : 'file';
+          const modeUpdatedBy =
+            typeof data.modeUpdatedBy === 'string' ? data.modeUpdatedBy : '';
+          const modeUpdatedByName =
+            typeof data.modeUpdatedByName === 'string' ? data.modeUpdatedByName : 'Partner';
 
-          // Ignore our own writes echoed back from Firestore
+          const partnerCount = base.participants.filter((p) => p.id !== participantId).length;
+
+          // Check mode switch
+          let changed = nextHostId !== base.hostId || nextMode !== base.mode;
+          if (nextMode !== base.mode && modeUpdatedBy && modeUpdatedBy !== participantId) {
+            const actorLabel = partnerCount > 1 ? modeUpdatedByName : 'Partner';
+            showToast(
+              nextMode === 'youtube'
+                ? `${actorLabel} switched to Watch YouTube Link`
+                : `${actorLabel} switched to Watch from File`
+            );
+          }
+
+          // Check File Mode playback update
+          let resolvedPlayback = base.playback;
+          const nextPlayback = parsePlayback(data.playback);
           if (nextPlayback.updatedBy && nextPlayback.updatedBy === participantId) {
             seenUpdateIdsRef.current.add(nextPlayback.updateId);
             if (nextPlayback.seq >= lastAppliedSeqRef.current) {
               lastAppliedSeqRef.current = nextPlayback.seq;
               lastAppliedUpdatedAtRef.current = nextPlayback.updatedAt;
             }
-            if (nextHostId !== base.hostId) {
-              const updatedHostOnly: RoomState = { ...base, hostId: nextHostId };
-              roomStateRef.current = updatedHostOnly;
-              setRoomState(updatedHostOnly);
-            }
-            return;
-          }
+          } else {
+            const alreadyApplied =
+              Boolean(nextPlayback.updateId) &&
+              seenUpdateIdsRef.current.has(nextPlayback.updateId);
+            const isOlderSeq = nextPlayback.seq < lastAppliedSeqRef.current;
+            const isSameSeqOlderTime =
+              nextPlayback.seq === lastAppliedSeqRef.current &&
+              nextPlayback.action !== 'init' &&
+              nextPlayback.updatedAt <= lastAppliedUpdatedAtRef.current;
 
-          // Ignore duplicate updateId or older updates
-          const alreadyApplied =
-            Boolean(nextPlayback.updateId) &&
-            seenUpdateIdsRef.current.has(nextPlayback.updateId);
-          const isOlderSeq = nextPlayback.seq < lastAppliedSeqRef.current;
-          const isSameSeqOlderTime =
-            nextPlayback.seq === lastAppliedSeqRef.current &&
-            nextPlayback.action !== 'init' &&
-            nextPlayback.updatedAt <= lastAppliedUpdatedAtRef.current;
+            if (!alreadyApplied && !isOlderSeq && !isSameSeqOlderTime) {
+              seenUpdateIdsRef.current.add(nextPlayback.updateId);
+              lastAppliedSeqRef.current = nextPlayback.seq;
+              lastAppliedUpdatedAtRef.current = nextPlayback.updatedAt;
+              resolvedPlayback = nextPlayback;
+              changed = true;
 
-          if (alreadyApplied || isOlderSeq || isSameSeqOlderTime) {
-            return;
-          }
-
-          seenUpdateIdsRef.current.add(nextPlayback.updateId);
-          lastAppliedSeqRef.current = nextPlayback.seq;
-          lastAppliedUpdatedAtRef.current = nextPlayback.updatedAt;
-
-          // Show partner action toast
-          if (nextPlayback.updatedBy && nextPlayback.updatedBy !== participantId) {
-            const partnerCount = base.participants.filter((p) => p.id !== participantId).length;
-            const actorLabel = partnerCount > 1 ? nextPlayback.updatedByName : 'Partner';
-            if (nextPlayback.action === 'play') {
-              showToast(`${actorLabel} played`);
-            } else if (nextPlayback.action === 'pause') {
-              showToast(`${actorLabel} paused`);
-            } else if (nextPlayback.action === 'seek') {
-              showToast(`${actorLabel} jumped to ${formatShortTime(nextPlayback.currentTime)}`);
-            } else if (nextPlayback.action === 'rate') {
-              showToast(`${actorLabel} set speed to ${nextPlayback.playbackRate}x`);
+              if (
+                nextMode === 'file' &&
+                nextPlayback.updatedBy &&
+                nextPlayback.updatedBy !== participantId
+              ) {
+                const actorLabel = partnerCount > 1 ? nextPlayback.updatedByName : 'Partner';
+                if (nextPlayback.action === 'play') {
+                  showToast(`${actorLabel} played`);
+                } else if (nextPlayback.action === 'pause') {
+                  showToast(`${actorLabel} paused`);
+                } else if (nextPlayback.action === 'seek') {
+                  showToast(`${actorLabel} jumped to ${formatShortTime(nextPlayback.currentTime)}`);
+                } else if (nextPlayback.action === 'rate') {
+                  showToast(`${actorLabel} set speed to ${nextPlayback.playbackRate}x`);
+                }
+              }
             }
           }
+
+          // Check YouTube Mode playback update
+          let resolvedYtPlayback = base.ytPlayback;
+          const nextYtPlayback = parseYouTubePlayback(data.ytPlayback);
+          if (nextYtPlayback.updatedBy && nextYtPlayback.updatedBy === participantId) {
+            seenYtUpdateIdsRef.current.add(nextYtPlayback.updateId);
+            if (nextYtPlayback.seq >= lastAppliedYtSeqRef.current) {
+              lastAppliedYtSeqRef.current = nextYtPlayback.seq;
+              lastAppliedYtUpdatedAtRef.current = nextYtPlayback.updatedAt;
+            }
+          } else {
+            const alreadyAppliedYt =
+              Boolean(nextYtPlayback.updateId) &&
+              seenYtUpdateIdsRef.current.has(nextYtPlayback.updateId);
+            const isOlderYtSeq = nextYtPlayback.seq < lastAppliedYtSeqRef.current;
+            const isSameYtSeqOlderTime =
+              nextYtPlayback.seq === lastAppliedYtSeqRef.current &&
+              nextYtPlayback.action !== 'init' &&
+              nextYtPlayback.updatedAt <= lastAppliedYtUpdatedAtRef.current;
+
+            if (!alreadyAppliedYt && !isOlderYtSeq && !isSameYtSeqOlderTime) {
+              seenYtUpdateIdsRef.current.add(nextYtPlayback.updateId);
+              lastAppliedYtSeqRef.current = nextYtPlayback.seq;
+              lastAppliedYtUpdatedAtRef.current = nextYtPlayback.updatedAt;
+              resolvedYtPlayback = nextYtPlayback;
+              changed = true;
+
+              if (
+                nextMode === 'youtube' &&
+                nextYtPlayback.updatedBy &&
+                nextYtPlayback.updatedBy !== participantId
+              ) {
+                const actorLabel = partnerCount > 1 ? nextYtPlayback.updatedByName : 'Partner';
+                if (nextYtPlayback.action === 'load') {
+                  showToast(`${actorLabel} loaded a YouTube video`);
+                } else if (nextYtPlayback.action === 'play') {
+                  showToast(`${actorLabel} played`);
+                } else if (nextYtPlayback.action === 'pause') {
+                  showToast(`${actorLabel} paused`);
+                } else if (nextYtPlayback.action === 'seek') {
+                  showToast(`${actorLabel} jumped to ${formatShortTime(nextYtPlayback.currentTime)}`);
+                } else if (nextYtPlayback.action === 'rate') {
+                  showToast(`${actorLabel} set speed to ${nextYtPlayback.playbackRate}x`);
+                }
+              }
+            }
+          }
+
+          if (!changed) return;
 
           const next: RoomState = {
             ...base,
             hostId: nextHostId,
-            playback: nextPlayback,
+            mode: nextMode,
+            playback: resolvedPlayback,
+            ytPlayback: resolvedYtPlayback,
           };
           roomStateRef.current = next;
           setRoomState(next);
@@ -507,6 +634,7 @@ export function useWatchParty({
                 parsedLastSeen ??
                 (d.id === participantId ? Date.now() + serverClockOffsetRef.current : undefined),
               fileInfo: parseFileInfo(raw.fileInfo),
+              adPlaying: Boolean(raw.adPlaying),
             };
           });
           reconcileParticipants(rawList, !snap.metadata.hasPendingWrites);
@@ -591,6 +719,63 @@ export function useWatchParty({
     [roomId, participantId]
   );
 
+  const setAdPlayingState = useCallback(
+    async (adPlaying: boolean) => {
+      if (localAdPlayingRef.current === adPlaying) return;
+      localAdPlayingRef.current = adPlaying;
+      try {
+        await updateDoc(doc(db, 'rooms', roomId, 'participants', participantId), {
+          adPlaying,
+          lastSeen: serverTimestamp(),
+        });
+      } catch {
+        // best-effort status update
+      }
+    },
+    [roomId, participantId]
+  );
+
+  const switchMode = useCallback(
+    async (nextMode: WatchMode) => {
+      if (roomStateRef.current?.mode === nextMode) return;
+      const cleanName = displayNameRef.current.trim().slice(0, 32) || 'Partner';
+
+      if (roomStateRef.current) {
+        const nextLocalState: RoomState = {
+          ...roomStateRef.current,
+          mode: nextMode,
+        };
+        roomStateRef.current = nextLocalState;
+        setRoomState(nextLocalState);
+      }
+
+      // Reset mode-specific participant flags cleanly
+      if (nextMode === 'youtube' && localFileInfoRef.current !== null) {
+        localFileInfoRef.current = null;
+        updateDoc(doc(db, 'rooms', roomId, 'participants', participantId), {
+          fileInfo: null,
+          adPlaying: false,
+        }).catch(() => {});
+      } else if (nextMode === 'file' && localAdPlayingRef.current) {
+        localAdPlayingRef.current = false;
+        updateDoc(doc(db, 'rooms', roomId, 'participants', participantId), {
+          adPlaying: false,
+        }).catch(() => {});
+      }
+
+      try {
+        await updateDoc(doc(db, 'rooms', roomId), {
+          mode: nextMode,
+          modeUpdatedBy: participantId,
+          modeUpdatedByName: cleanName,
+        });
+      } catch (err) {
+        setNotice(formatFirebaseError(err, 'Unable to switch watch mode right now.'));
+      }
+    },
+    [roomId, participantId]
+  );
+
   const emitPlaybackAction = useCallback(
     async (
       action: PlaybackAction,
@@ -654,6 +839,71 @@ export function useWatchParty({
     [roomId, participantId]
   );
 
+  const emitYouTubeAction = useCallback(
+    async (
+      action: YouTubeAction,
+      payload: {
+        videoId: string;
+        isPlaying: boolean;
+        currentTime: number;
+        playbackRate: number;
+      }
+    ) => {
+      const updateId = `${participantId.slice(0, 6)}_${Date.now()}_${Math.random()
+        .toString(36)
+        .slice(2, 6)}`;
+      const nextSeq =
+        Math.max(lastAppliedYtSeqRef.current, roomStateRef.current?.ytPlayback.seq ?? 0) + 1;
+      const estimatedServerNow = Date.now() + serverClockOffsetRef.current;
+      const cleanName = displayNameRef.current.trim().slice(0, 32) || 'Partner';
+      const clampedTime = Math.max(0, payload.currentTime);
+
+      seenYtUpdateIdsRef.current.add(updateId);
+      lastAppliedYtSeqRef.current = nextSeq;
+      lastAppliedYtUpdatedAtRef.current = estimatedServerNow;
+
+      if (roomStateRef.current) {
+        const nextLocalState: RoomState = {
+          ...roomStateRef.current,
+          ytPlayback: {
+            action,
+            videoId: payload.videoId,
+            currentTime: clampedTime,
+            isPlaying: payload.isPlaying,
+            playbackRate: payload.playbackRate,
+            updatedBy: participantId,
+            updatedByName: cleanName,
+            updateId,
+            updatedAt: estimatedServerNow,
+            seq: nextSeq,
+          },
+        };
+        roomStateRef.current = nextLocalState;
+        setRoomState(nextLocalState);
+      }
+
+      try {
+        await updateDoc(doc(db, 'rooms', roomId), {
+          ytPlayback: {
+            action,
+            videoId: payload.videoId,
+            currentTime: clampedTime,
+            isPlaying: payload.isPlaying,
+            playbackRate: payload.playbackRate,
+            updatedBy: participantId,
+            updatedByName: cleanName,
+            updateId,
+            updatedAt: serverTimestamp(),
+            seq: nextSeq,
+          },
+        });
+      } catch (err) {
+        setNotice(formatFirebaseError(err, 'Unable to sync YouTube playback right now.'));
+      }
+    },
+    [roomId, participantId]
+  );
+
   const sendChatMessage = useCallback(
     async (text: string) => {
       const trimmed = text.trim().slice(0, 1000);
@@ -690,6 +940,7 @@ export function useWatchParty({
     [participants, participantId]
   );
   const partnerOnline = partners.length > 0;
+  const partnerAdPlaying = partners.some((p) => Boolean(p.adPlaying));
   const bothReady =
     participants.length >= 2 && participants.every((p) => Boolean(p.fileInfo?.ready));
 
@@ -715,12 +966,14 @@ export function useWatchParty({
   return {
     selfId: participantId,
     isHost: Boolean(me?.isHost || roomState?.hostId === participantId),
+    mode: roomState?.mode ?? 'file',
     joinError,
     roomState,
     participants,
     me,
     partners,
     partnerOnline,
+    partnerAdPlaying,
     bothReady,
     fileMismatchWarning,
     unreadCount,
@@ -731,7 +984,10 @@ export function useWatchParty({
     partnerToast,
     clearPartnerToast: () => setPartnerToast(null),
     reportLocalFile,
+    setAdPlayingState,
+    switchMode,
     emitPlaybackAction,
+    emitYouTubeAction,
     sendChatMessage,
     leaveRoom,
   };

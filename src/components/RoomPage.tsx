@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { LogOut, Share2, Users, WifiOff, X } from 'lucide-react';
+import { FileVideo, LogOut, Share2, Tv, Users, WifiOff, X } from 'lucide-react';
 import { useWatchParty } from '../hooks/useWatchParty';
 import { ChatPanel } from './ChatPanel';
 import { InviteSection } from './InviteSection';
 import { ParticipantsPanel } from './ParticipantsPanel';
 import { VideoStage } from './VideoStage';
+import { YouTubeStage } from './YouTubeStage';
 
 interface RoomPageProps {
   roomId: string;
@@ -31,10 +32,12 @@ export const RoomPage: React.FC<RoomPageProps> = ({
 
   const {
     selfId,
+    mode,
     joinError,
     roomState,
     participants,
     partnerOnline,
+    partnerAdPlaying,
     bothReady,
     fileMismatchWarning,
     unreadCount,
@@ -45,7 +48,10 @@ export const RoomPage: React.FC<RoomPageProps> = ({
     partnerToast,
     clearPartnerToast,
     reportLocalFile,
+    setAdPlayingState,
+    switchMode,
     emitPlaybackAction,
+    emitYouTubeAction,
     sendChatMessage,
     leaveRoom,
   } = useWatchParty({
@@ -152,7 +158,7 @@ export const RoomPage: React.FC<RoomPageProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            {/* Partner online/offline pill */}
+            {/* Partner online/offline indicator */}
             <div className="hidden xs:inline-flex sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#2A2D2C] border border-[#0D0D0D]/30 text-[11px] sm:text-xs font-medium text-[#CBCFCD] whitespace-nowrap">
               <span
                 className={`w-1.5 h-1.5 rounded-full shrink-0 ${
@@ -238,7 +244,7 @@ export const RoomPage: React.FC<RoomPageProps> = ({
         </div>
       )}
 
-      {/* Main Layout: Video on Top / Left, Chat Directly Visible Below / Right */}
+      {/* Main Layout: Mode Tabs + Active Player on Top / Left, Chat Directly Visible Below / Right */}
       <div
         className={
           isFullscreen
@@ -250,26 +256,99 @@ export const RoomPage: React.FC<RoomPageProps> = ({
           className={
             isFullscreen
               ? 'w-full h-full'
-              : 'relative w-full h-[42dvh] sm:h-[48dvh] landscape:h-full landscape:flex-1 lg:h-full lg:flex-1 min-w-0 min-h-[160px] landscape:min-h-0 flex flex-col shrink-0 landscape:shrink lg:shrink'
+              : 'relative w-full h-[48dvh] sm:h-[52dvh] landscape:h-full landscape:flex-1 lg:h-full lg:flex-1 min-w-0 min-h-[180px] landscape:min-h-0 flex flex-col gap-2 shrink-0 landscape:shrink lg:shrink'
           }
         >
-          <VideoStage
-            participantId={selfId}
-            bothReady={bothReady}
-            partnerOnline={partnerOnline}
-            fileMismatchWarning={fileMismatchWarning}
-            partnerToast={partnerToast}
-            playback={roomState?.playback ?? null}
-            messages={roomState?.messages || []}
-            unreadCount={unreadCount}
-            isFullscreenChatOpen={isFullscreenChatOpen}
-            onFullscreenChange={handleFullscreenChange}
-            onToggleFullscreenChat={() => setIsFullscreenChatOpen((o) => !o)}
-            onSendMessage={sendChatMessage}
-            onReportLocalFile={reportLocalFile}
-            onEmitPlaybackAction={emitPlaybackAction}
-            onDismissToast={clearPartnerToast}
-          />
+          {/* Separate Mode Tabs (never mixed in one box) */}
+          {!isFullscreen && (
+            <div
+              role="tablist"
+              aria-label="Watch mode"
+              className="flex items-center gap-2 shrink-0 px-0.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'file'}
+                onClick={() => void switchMode('file')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full border text-xs font-medium transition-colors whitespace-nowrap min-h-[34px] ${
+                  mode === 'file'
+                    ? 'bg-[#0D0D0D] border-[#0D0D0D] text-[#CBCFCD]'
+                    : 'bg-transparent hover:bg-[#0D0D0D]/5 border-[#0D0D0D]/30 text-[#0D0D0D]/80'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    mode === 'file' ? 'coral-glow-dot' : 'bg-[#0D0D0D]/30'
+                  }`}
+                  aria-hidden="true"
+                />
+                <FileVideo className="w-3.5 h-3.5" />
+                <span>Watch from File</span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'youtube'}
+                onClick={() => void switchMode('youtube')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full border text-xs font-medium transition-colors whitespace-nowrap min-h-[34px] ${
+                  mode === 'youtube'
+                    ? 'bg-[#0D0D0D] border-[#0D0D0D] text-[#CBCFCD]'
+                    : 'bg-transparent hover:bg-[#0D0D0D]/5 border-[#0D0D0D]/30 text-[#0D0D0D]/80'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    mode === 'youtube' ? 'coral-glow-dot' : 'bg-[#0D0D0D]/30'
+                  }`}
+                  aria-hidden="true"
+                />
+                <Tv className="w-3.5 h-3.5" />
+                <span>Watch YouTube Link</span>
+              </button>
+            </div>
+          )}
+
+          {/* Active Mode Stage — switching unmounts & destroys the other player completely */}
+          <div className="flex-1 min-h-0 flex flex-col">
+            {mode === 'youtube' ? (
+              <YouTubeStage
+                participantId={selfId}
+                partnerOnline={partnerOnline}
+                partnerAdPlaying={partnerAdPlaying}
+                partnerToast={partnerToast}
+                ytPlayback={roomState?.ytPlayback ?? null}
+                messages={roomState?.messages || []}
+                unreadCount={unreadCount}
+                isFullscreenChatOpen={isFullscreenChatOpen}
+                onFullscreenChange={handleFullscreenChange}
+                onToggleFullscreenChat={() => setIsFullscreenChatOpen((o) => !o)}
+                onSendMessage={sendChatMessage}
+                onSetAdPlaying={setAdPlayingState}
+                onEmitYouTubeAction={emitYouTubeAction}
+                onDismissToast={clearPartnerToast}
+              />
+            ) : (
+              <VideoStage
+                participantId={selfId}
+                bothReady={bothReady}
+                partnerOnline={partnerOnline}
+                fileMismatchWarning={fileMismatchWarning}
+                partnerToast={partnerToast}
+                playback={roomState?.playback ?? null}
+                messages={roomState?.messages || []}
+                unreadCount={unreadCount}
+                isFullscreenChatOpen={isFullscreenChatOpen}
+                onFullscreenChange={handleFullscreenChange}
+                onToggleFullscreenChat={() => setIsFullscreenChatOpen((o) => !o)}
+                onSendMessage={sendChatMessage}
+                onReportLocalFile={reportLocalFile}
+                onEmitPlaybackAction={emitPlaybackAction}
+                onDismissToast={clearPartnerToast}
+              />
+            )}
+          </div>
         </main>
 
         {!isFullscreen && (
@@ -289,6 +368,7 @@ export const RoomPage: React.FC<RoomPageProps> = ({
         <ParticipantsPanel
           isOpen={showParticipants}
           roomId={roomId}
+          mode={mode}
           participants={participants}
           selfId={selfId}
           onOpenInvite={() => {

@@ -1,10 +1,11 @@
 import React from 'react';
-import { CheckCircle2, Clock, Film, X } from 'lucide-react';
-import type { Participant } from '../../shared/types';
+import { CheckCircle2, Clock, Film, Tv, X } from 'lucide-react';
+import type { Participant, WatchMode } from '../../shared/types';
 
 interface ParticipantsPanelProps {
   isOpen: boolean;
   roomId: string;
+  mode: WatchMode;
   participants: Participant[];
   selfId: string;
   onOpenInvite: () => void;
@@ -14,6 +15,7 @@ interface ParticipantsPanelProps {
 export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({
   isOpen,
   roomId,
+  mode,
   participants,
   selfId,
   onOpenInvite,
@@ -81,7 +83,12 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({
                   <p className="text-[11px] font-light text-[#CBCFCD]/60 truncate flex items-center gap-1.5 mt-0.5">
                     <span>{p.isHost ? 'Host' : 'Guest'}</span>
                     <span aria-hidden="true">·</span>
-                    {fileReady ? (
+                    {mode === 'youtube' ? (
+                      <span className="inline-flex items-center gap-1 truncate text-[#CBCFCD]/85">
+                        <Tv className="w-3 h-3 shrink-0" />
+                        <span>{p.adPlaying ? 'Watching ad' : 'YouTube Link'}</span>
+                      </span>
+                    ) : fileReady ? (
                       <span className="inline-flex items-center gap-1 truncate text-[#CBCFCD]/85">
                         <Film className="w-3 h-3 shrink-0" />
                         <span className="truncate">{p.fileInfo?.name}</span>
@@ -93,7 +100,12 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({
                 </div>
 
                 <div className="shrink-0 flex items-center">
-                  {fileReady ? (
+                  {mode === 'youtube' ? (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-[#CBCFCD]">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#F2644E]" />
+                      <span>{p.adPlaying ? 'Ad' : 'Active'}</span>
+                    </span>
+                  ) : fileReady ? (
                     <span className="inline-flex items-center gap-1 text-[11px] text-[#CBCFCD]">
                       <CheckCircle2 className="w-3.5 h-3.5 text-[#F2644E]" />
                       <span>Ready</span>

@@ -1,3 +1,5 @@
+export type WatchMode = 'file' | 'youtube';
+
 export interface ParticipantFileInfo {
   name: string;
   size: number;
@@ -19,6 +21,21 @@ export interface PlaybackState {
   seq: number;
 }
 
+export type YouTubeAction = 'init' | 'load' | 'play' | 'pause' | 'seek' | 'rate';
+
+export interface YouTubePlaybackState {
+  action: YouTubeAction;
+  videoId: string;
+  currentTime: number;
+  isPlaying: boolean;
+  playbackRate: number;
+  updatedBy: string;
+  updatedByName: string;
+  updateId: string;
+  updatedAt: number;
+  seq: number;
+}
+
 export interface Participant {
   id: string;
   name: string;
@@ -26,6 +43,7 @@ export interface Participant {
   joinedAt: number;
   lastSeen?: number;
   fileInfo?: ParticipantFileInfo | null;
+  adPlaying?: boolean;
 }
 
 export interface ChatMessage {
@@ -39,7 +57,9 @@ export interface ChatMessage {
 export interface RoomState {
   roomId: string;
   hostId: string;
+  mode: WatchMode;
   participants: Participant[];
   playback: PlaybackState;
+  ytPlayback: YouTubePlaybackState;
   messages: ChatMessage[];
 }

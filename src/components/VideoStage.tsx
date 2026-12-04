@@ -259,11 +259,27 @@ export const VideoStage: React.FC<VideoStageProps> = ({
       if (selectedFile?.url) {
         URL.revokeObjectURL(selectedFile.url);
       }
+    };
+  }, [selectedFile]);
+
+  useEffect(() => {
+    return () => {
       if (remoteApplyTimerRef.current) clearTimeout(remoteApplyTimerRef.current);
       clearControlsAutoHide();
+      const doc = document as WebkitDocument;
+      if (doc.fullscreenElement && typeof doc.exitFullscreen === 'function') {
+        doc.exitFullscreen().catch(() => {});
+      } else if (doc.webkitFullscreenElement && typeof doc.webkitExitFullscreen === 'function') {
+        try {
+          void doc.webkitExitFullscreen();
+        } catch {
+          // ignore
+        }
+      }
       unlockOrientation();
+      onFullscreenChange(false);
     };
-  }, [selectedFile, clearControlsAutoHide]);
+  }, [clearControlsAutoHide, onFullscreenChange]);
 
   // Set isApplyingRemote = true and reset ~500 ms after the last resulting native video event
   const scheduleApplyingRemoteReset = useCallback(() => {
