@@ -52,8 +52,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     <aside
       className={
         isOverlay
-          ? 'w-full sm:w-80 md:w-96 h-full rounded-2xl glossy-surface border border-[#CBCFCD]/20 flex flex-col text-[#CBCFCD] overflow-hidden shadow-2xl'
-          : 'h-full w-full lg:w-80 xl:w-96 rounded-2xl sm:rounded-3xl glossy-surface border border-[#0D0D0D]/40 flex flex-col shrink-0 text-[#CBCFCD] overflow-hidden'
+          ? 'w-full sm:w-80 md:w-96 h-full min-h-0 rounded-2xl glossy-surface border border-[#CBCFCD]/20 flex flex-col text-[#CBCFCD] overflow-hidden shadow-2xl'
+          : 'h-full min-h-0 w-full landscape:max-lg:w-72 sm:landscape:max-lg:w-80 lg:w-80 xl:w-96 rounded-2xl sm:rounded-3xl glossy-surface border border-[#0D0D0D]/40 flex flex-col shrink-0 text-[#CBCFCD] overflow-hidden'
       }
     >
       {/* Header */}

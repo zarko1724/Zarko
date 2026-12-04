@@ -964,7 +964,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
         {/* Collapsible Chat Overlay inside Fullscreen Mode */}
         {isFullscreen && isFullscreenChatOpen && (
-          <div className="absolute inset-y-[max(0.75rem,env(safe-area-inset-top))] right-[max(0.75rem,env(safe-area-inset-right))] left-[max(0.75rem,env(safe-area-inset-left))] sm:left-auto z-40 flex justify-end pointer-events-none pb-[env(safe-area-inset-bottom)]">
+          <div className="absolute inset-y-[max(0.75rem,env(safe-area-inset-top))] right-[max(0.75rem,env(safe-area-inset-right))] left-[max(0.75rem,env(safe-area-inset-left))] sm:left-auto z-40 flex justify-end pointer-events-none pb-[calc(60px+env(safe-area-inset-bottom))]">
             <div className="pointer-events-auto h-full w-full sm:w-auto">
               <ChatPanel
                 variant="fullscreen-overlay"

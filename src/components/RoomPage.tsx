@@ -243,14 +243,14 @@ export const RoomPage: React.FC<RoomPageProps> = ({
         className={
           isFullscreen
             ? 'w-full h-full'
-            : 'relative flex-1 min-h-0 flex flex-col lg:flex-row gap-2.5 sm:gap-3.5 overflow-hidden'
+            : 'relative flex-1 min-h-0 flex flex-col landscape:flex-row lg:flex-row gap-2.5 sm:gap-3.5 overflow-hidden'
         }
       >
         <main
           className={
             isFullscreen
               ? 'w-full h-full'
-              : 'relative w-full h-[46dvh] sm:h-[52dvh] lg:h-full lg:flex-1 min-w-0 min-h-[240px] flex flex-col shrink-0 lg:shrink'
+              : 'relative w-full h-[42dvh] sm:h-[48dvh] landscape:h-full landscape:flex-1 lg:h-full lg:flex-1 min-w-0 min-h-[160px] landscape:min-h-0 flex flex-col shrink-0 landscape:shrink lg:shrink'
           }
         >
           <VideoStage
@@ -273,7 +273,7 @@ export const RoomPage: React.FC<RoomPageProps> = ({
         </main>
 
         {!isFullscreen && (
-          <div className="flex-1 lg:flex-none lg:h-full min-h-[180px] flex">
+          <div className="flex-1 min-h-[140px] landscape:flex-none landscape:h-full landscape:min-h-0 lg:flex-none lg:h-full flex pb-[calc(60px+env(safe-area-inset-bottom))]">
             <ChatPanel
               variant="inline"
               messages={roomState?.messages || []}
