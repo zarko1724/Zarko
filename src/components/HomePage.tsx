@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { ArrowRight, Plus, Users } from 'lucide-react';
 import { formatFirebaseError } from '../lib/firebase';
 import { extractRoomCode } from '../lib/roomService';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface HomePageProps {
   onCreateRoom: (displayName: string) => Promise<void>;
@@ -67,10 +68,11 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
   return (
     <div className="min-h-dvh w-full matte-canvas text-[#0D0D0D] flex flex-col justify-between px-5 py-6 sm:px-10 sm:py-8">
       {/* Minimal Top Bar */}
-      <header className="w-full max-w-5xl mx-auto flex items-center justify-between gap-6">
+      <header className="w-full max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-3">
         <span className="font-display text-xs sm:text-sm font-bold uppercase tracking-[0.14em] text-[#0D0D0D] whitespace-nowrap shrink-0">
           ZARKO STUDIO
         </span>
+        <PWAInstallButton />
       </header>
 
       {/* Main Centered Hero */}

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="zarkoBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2A2D2C" />
+      <stop offset="100%" stop-color="#0D0D0D" />
+    </linearGradient>
+    <filter id="coralGlow" x="-30%" y="-80%" width="160%" height="260%">
+      <feGaussianBlur stdDeviation="8" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#zarkoBg)" stroke="#CBCFCD" stroke-opacity="0.2" stroke-width="4" />
+  <path d="M150 138H362V188L222 332H362V382H150V332L290 188H150V138Z" fill="#CBCFCD" />
+  <rect x="196" y="410" width="120" height="14" rx="7" fill="#F2644E" filter="url(#coralGlow)" />
+</svg>

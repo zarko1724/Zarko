@@ -6,7 +6,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import { HomePage } from './components/HomePage';
 import { JoinGate } from './components/JoinGate';
+import { OfflineScreen } from './components/OfflineScreen';
 import { RoomPage } from './components/RoomPage';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { formatFirebaseError } from './lib/firebase';
 import {
   checkRoomExists,
@@ -36,6 +38,7 @@ function parseRoomIdFromUrl(urlInput: string): string | null {
 }
 
 export default function App() {
+  const isOnline = useOnlineStatus();
   const [routeRoomId, setRouteRoomId] = useState<string | null>(() =>
     parseRoomIdFromUrl(`${window.location.pathname}${window.location.search}`)
   );
@@ -167,6 +170,10 @@ export default function App() {
     setRoomCheckError(null);
     navigateTo('/');
   }, [navigateTo]);
+
+  if (!isOnline && !session) {
+    return <OfflineScreen />;
+  }
 
   if (!routeRoomId) {
     return (
