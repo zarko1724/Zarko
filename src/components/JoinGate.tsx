@@ -1,16 +1,14 @@
 import React, { useState } from 'react';
-import { ArrowRight, Mic, Video } from 'lucide-react';
+import { ArrowRight } from 'lucide-react';
 
 interface JoinGateProps {
   roomId: string;
-  onJoin: (options: { displayName: string; micOn: boolean; camOn: boolean }) => void;
+  onJoin: (options: { displayName: string }) => void;
   onBackHome: () => void;
 }
 
 export const JoinGate: React.FC<JoinGateProps> = ({ roomId, onJoin, onBackHome }) => {
   const [displayName, setDisplayName] = useState('');
-  const [micOn, setMicOn] = useState(true);
-  const [camOn, setCamOn] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -20,7 +18,7 @@ export const JoinGate: React.FC<JoinGateProps> = ({ roomId, onJoin, onBackHome }
       setError('Please enter your name to join the room.');
       return;
     }
-    onJoin({ displayName: trimmed, micOn, camOn });
+    onJoin({ displayName: trimmed });
   };
 
   return (
@@ -69,42 +67,6 @@ export const JoinGate: React.FC<JoinGateProps> = ({ roomId, onJoin, onBackHome }
               autoFocus
               className="w-full px-4 py-3.5 rounded-2xl bg-[#0D0D0D]/60 border border-[#CBCFCD]/20 text-sm text-[#CBCFCD] placeholder:text-[#CBCFCD]/40 focus:outline-none focus:border-[#CBCFCD]/70 transition-colors"
             />
-          </div>
-
-          <div className="mt-5 flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => setMicOn((v) => !v)}
-              className="flex-1 inline-flex items-center justify-center gap-2.5 px-4 py-3 rounded-full bg-[#0D0D0D]/75 hover:bg-[#0D0D0D] border border-[#CBCFCD]/20 text-xs font-medium text-[#CBCFCD] transition-all duration-150 min-h-[44px]"
-            >
-              <span className="relative inline-flex items-center justify-center">
-                <Mic className="w-4 h-4 text-[#CBCFCD]" />
-                {!micOn && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute w-5 h-[1.5px] bg-[#F2644E] -rotate-45 rounded-full shadow-[0_0_6px_rgba(242,100,78,0.85)]"
-                  />
-                )}
-              </span>
-              <span>{micOn ? 'Mic On' : 'Mic Off'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setCamOn((v) => !v)}
-              className="flex-1 inline-flex items-center justify-center gap-2.5 px-4 py-3 rounded-full bg-[#0D0D0D]/75 hover:bg-[#0D0D0D] border border-[#CBCFCD]/20 text-xs font-medium text-[#CBCFCD] transition-all duration-150 min-h-[44px]"
-            >
-              <span className="relative inline-flex items-center justify-center">
-                <Video className="w-4 h-4 text-[#CBCFCD]" />
-                {!camOn && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute w-5 h-[1.5px] bg-[#F2644E] -rotate-45 rounded-full shadow-[0_0_6px_rgba(242,100,78,0.85)]"
-                  />
-                )}
-              </span>
-              <span>{camOn ? 'Camera On' : 'Camera Off'}</span>
-            </button>
           </div>
 
           {error && (

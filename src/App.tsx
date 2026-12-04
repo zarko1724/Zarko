@@ -18,8 +18,6 @@ interface ActiveSession {
   roomId: string;
   displayName: string;
   participantId: string;
-  micOn: boolean;
-  camOn: boolean;
 }
 
 function parseRoomIdFromPath(pathname: string): string | null {
@@ -103,8 +101,6 @@ export default function App() {
         roomId,
         displayName,
         participantId: hostId,
-        micOn: true,
-        camOn: false,
       });
       navigateTo(`/room/${roomId}`);
     },
@@ -122,8 +118,6 @@ export default function App() {
         roomId,
         displayName,
         participantId: generateParticipantId(),
-        micOn: true,
-        camOn: false,
       });
       navigateTo(`/room/${roomId}`);
     },
@@ -131,14 +125,12 @@ export default function App() {
   );
 
   const handleJoinFromGate = useCallback(
-    (options: { displayName: string; micOn: boolean; camOn: boolean }) => {
+    (options: { displayName: string }) => {
       if (!routeRoomId) return;
       setSession({
         roomId: routeRoomId,
         displayName: options.displayName,
         participantId: generateParticipantId(),
-        micOn: options.micOn,
-        camOn: options.camOn,
       });
     },
     [routeRoomId]
@@ -233,8 +225,6 @@ export default function App() {
       roomId={session.roomId}
       displayName={session.displayName}
       participantId={session.participantId}
-      initialMicOn={session.micOn}
-      initialCamOn={session.camOn}
       onLeave={handleLeaveRoom}
     />
   );

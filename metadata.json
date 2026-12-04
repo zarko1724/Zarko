@@ -1,6 +1,6 @@
 {
   "name": "Zarko Studio",
-  "description": "Private real-time watch party for synchronized cinema, voice and video calls, screen sharing, local file streaming, and live chat.",
-  "requestFramePermissions": ["camera", "microphone"],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "description": "Private real-time watch party for synchronized local movie playback and live chat.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
 }

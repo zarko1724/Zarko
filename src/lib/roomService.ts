@@ -8,6 +8,15 @@ export function isValidRoomId(roomId: string): boolean {
   return ROOM_ID_REGEX.test(roomId.trim());
 }
 
+export function extractRoomCode(input: string): string {
+  const trimmed = input.trim();
+  if (!trimmed) return '';
+  const match = trimmed.match(/\/room\/([a-zA-Z0-9_-]{3,32})/i);
+  if (match) return match[1];
+  const cleaned = trimmed.replace(/[^a-zA-Z0-9_-]/g, '');
+  return cleaned.slice(0, 32);
+}
+
 export function generateParticipantId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
@@ -46,13 +55,16 @@ export async function createFirestoreRoom(
     hostId,
     createdAt: serverTimestamp(),
     active: true,
-    guestsCanControl: false,
-    mediaSource: { type: 'none' },
     playback: {
       isPlaying: false,
-      position: 0,
+      currentTime: 0,
       playbackRate: 1,
-      updatedAt: Date.now(),
+      updatedAt: serverTimestamp(),
+      updatedById: hostId,
+      updatedByName: cleanHostName,
+      action: 'init',
+      actionId: 'init',
+      pausedForBuffer: false,
     },
   });
 

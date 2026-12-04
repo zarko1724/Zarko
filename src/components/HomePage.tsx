@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { ArrowRight, Plus, Users } from 'lucide-react';
 import { formatFirebaseError } from '../lib/firebase';
-import { extractRoomCode } from '../lib/videoSource';
+import { extractRoomCode } from '../lib/roomService';
 
 interface HomePageProps {
   onCreateRoom: (displayName: string) => Promise<void>;
@@ -44,7 +44,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
       return;
     }
     if (!code || code.length < 3) {
-      setError('Enter a valid room code or invite link.');
+      setError('Enter a valid room code.');
       return;
     }
     try {
@@ -52,7 +52,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
       await onJoinRoom(code, trimmedName);
     } catch (err) {
       if (err instanceof Error && err.message === 'Room not found') {
-        setError('Room not found. Check the room code or invite link.');
+        setError('Room not found. Check the room code and try again.');
       } else {
         setError(formatFirebaseError(err, 'Unable to join this room right now.'));
       }
@@ -197,13 +197,13 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
             </div>
 
             <label className="block text-xs font-normal text-[#CBCFCD]/80 mb-2">
-              Room code or invite link
+              Room code
             </label>
             <input
               type="text"
               value={roomInput}
               onChange={(e) => setRoomInput(e.target.value)}
-              placeholder="e.g., abc123 or paste invite link"
+              placeholder="e.g., abc123"
               autoFocus
               className="w-full px-4 py-3.5 rounded-2xl bg-[#0D0D0D]/60 border border-[#CBCFCD]/20 text-sm text-[#CBCFCD] placeholder:text-[#CBCFCD]/40 focus:outline-none focus:border-[#CBCFCD]/70 transition-colors mb-4"
             />
@@ -243,9 +243,9 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
       <footer className="w-full max-w-5xl mx-auto flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs font-light text-[#0D0D0D]/65 py-2">
         <span>Real-Time Sync</span>
         <span aria-hidden="true">·</span>
-        <span>Voice &amp; Video Call</span>
+        <span>Local Movie Playback</span>
         <span aria-hidden="true">·</span>
-        <span>Direct File &amp; Screen Streaming</span>
+        <span>Live Chat</span>
       </footer>
     </div>
   );

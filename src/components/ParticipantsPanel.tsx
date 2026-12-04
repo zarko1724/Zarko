@@ -1,17 +1,12 @@
 import React from 'react';
-import { Check, Copy, Mic, Video, X } from 'lucide-react';
+import { CheckCircle2, Clock, Film, Loader2, X } from 'lucide-react';
 import type { Participant } from '../../shared/types';
 
 interface ParticipantsPanelProps {
   isOpen: boolean;
   roomId: string;
   participants: Participant[];
-  socketId: string | null;
-  isHost: boolean;
-  guestsCanControl: boolean;
-  copied: boolean;
-  onCopyInvite: () => void;
-  onToggleGuestControl: (allow: boolean) => void;
+  selfId: string;
   onClose: () => void;
 }
 
@@ -19,12 +14,7 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({
   isOpen,
   roomId,
   participants,
-  socketId,
-  isHost,
-  guestsCanControl,
-  copied,
-  onCopyInvite,
-  onToggleGuestControl,
+  selfId,
   onClose,
 }) => {
   if (!isOpen) return null;
@@ -43,8 +33,8 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({
             <h2 className="font-display text-xs font-bold uppercase tracking-wider text-[#CBCFCD]">
               PARTICIPANTS ({participants.length})
             </h2>
-            <p className="text-[11px] font-mono-tabular text-[#CBCFCD]/60 mt-1">
-              Room · {roomId}
+            <p className="text-[11px] font-mono-tabular text-[#CBCFCD]/65 mt-1">
+              Room code · {roomId}
             </p>
           </div>
           <button
@@ -57,63 +47,19 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({
           </button>
         </div>
 
-        {/* Invite link action */}
-        <div className="p-5 border-b border-[#CBCFCD]/15">
-          <div className="flex flex-col items-center">
-            <button
-              type="button"
-              onClick={onCopyInvite}
-              className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-full bg-[#0D0D0D] hover:bg-[#0D0D0D]/80 border border-[#CBCFCD]/20 text-xs font-medium text-[#CBCFCD] transition-colors min-h-[44px]"
-            >
-              {copied ? <Check className="w-4 h-4 text-[#F2644E]" /> : <Copy className="w-4 h-4" />}
-              <span>{copied ? 'Link copied' : 'Copy Invite Link'}</span>
-            </button>
-            <span className="mt-1.5 h-[2px] w-16 rounded-full coral-glow-strip" aria-hidden="true" />
-          </div>
-
-          {/* Host Playback Permission Toggle */}
-          <div className="mt-5 flex items-center justify-between gap-3">
-            <div>
-              <p className="text-xs font-medium text-[#CBCFCD]">
-                Guest playback control
-              </p>
-              <p className="text-[11px] font-light text-[#CBCFCD]/65 mt-0.5">
-                {guestsCanControl
-                  ? 'All guests can play, pause, seek, and load sources.'
-                  : 'Only the host controls playback.'}
-              </p>
-            </div>
-
-            {isHost ? (
-              <button
-                type="button"
-                role="switch"
-                aria-checked={guestsCanControl}
-                onClick={() => onToggleGuestControl(!guestsCanControl)}
-                className={`w-12 h-6 rounded-full border border-[#CBCFCD]/25 p-0.5 transition-colors shrink-0 ${
-                  guestsCanControl ? 'bg-[#0D0D0D]' : 'bg-[#0D0D0D]/45'
-                }`}
-              >
-                <span
-                  className={`block w-4.5 h-4.5 rounded-full transition-all duration-150 ${
-                    guestsCanControl
-                      ? 'translate-x-6 coral-glow-dot'
-                      : 'translate-x-0 bg-[#CBCFCD]/75'
-                  }`}
-                />
-              </button>
-            ) : (
-              <span className="text-[11px] text-[#CBCFCD]/70 shrink-0">
-                {guestsCanControl ? 'Allowed' : 'Host only'}
-              </span>
-            )}
-          </div>
+        <div className="px-5 py-3 border-b border-[#CBCFCD]/15 bg-[#0D0D0D]/25">
+          <p className="text-[11px] font-light text-[#CBCFCD]/75">
+            Share room code <span className="font-mono-tabular font-medium text-[#CBCFCD]">{roomId}</span> so your partner can join. Either person can control playback once both files are ready.
+          </p>
         </div>
 
         {/* Participant List */}
         <ul className="max-h-72 overflow-y-auto divide-y divide-[#CBCFCD]/10">
           {participants.map((p) => {
-            const isMe = p.id === socketId;
+            const isMe = p.id === selfId;
+            const fileReady = Boolean(p.fileInfo?.ready);
+            const isBuffering = Boolean(p.fileInfo?.buffering);
+
             return (
               <li
                 key={p.id}
@@ -124,32 +70,37 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({
                     {p.name}
                     {isMe ? ' (You)' : ''}
                   </p>
-                  <p className="text-[11px] font-light text-[#CBCFCD]/60">
-                    {p.isHost ? 'Host' : 'Guest'}
-                    {p.isPresenting ? ' · Presenting' : ''}
+                  <p className="text-[11px] font-light text-[#CBCFCD]/60 truncate flex items-center gap-1.5 mt-0.5">
+                    <span>{p.isHost ? 'Host' : 'Guest'}</span>
+                    <span aria-hidden="true">·</span>
+                    {fileReady ? (
+                      <span className="inline-flex items-center gap-1 truncate text-[#CBCFCD]/85">
+                        <Film className="w-3 h-3 shrink-0" />
+                        <span className="truncate">{p.fileInfo?.name}</span>
+                      </span>
+                    ) : (
+                      <span>Choosing movie file...</span>
+                    )}
                   </p>
                 </div>
 
-                <div className="flex items-center gap-3 shrink-0 text-[#CBCFCD]">
-                  <span className="relative inline-flex items-center justify-center">
-                    <Mic className={`w-3.5 h-3.5 ${p.micOn ? 'opacity-100' : 'opacity-65'}`} />
-                    {!p.micOn && (
-                      <span
-                        aria-hidden="true"
-                        className="absolute w-4 h-[1.5px] bg-[#F2644E] -rotate-45 rounded-full"
-                      />
-                    )}
-                  </span>
-
-                  <span className="relative inline-flex items-center justify-center">
-                    <Video className={`w-3.5 h-3.5 ${p.camOn ? 'opacity-100' : 'opacity-65'}`} />
-                    {!p.camOn && (
-                      <span
-                        aria-hidden="true"
-                        className="absolute w-4 h-[1.5px] bg-[#F2644E] -rotate-45 rounded-full"
-                      />
-                    )}
-                  </span>
+                <div className="shrink-0 flex items-center">
+                  {isBuffering ? (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-[#F2644E]">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Buffering</span>
+                    </span>
+                  ) : fileReady ? (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-[#CBCFCD]">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#F2644E]" />
+                      <span>Ready</span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-[#CBCFCD]/55">
+                      <Clock className="w-3.5 h-3.5" />
+                      <span>Waiting</span>
+                    </span>
+                  )}
                 </div>
               </li>
             );

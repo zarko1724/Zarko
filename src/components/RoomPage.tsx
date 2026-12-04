@@ -1,10 +1,7 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, Copy, Lock, Unlock, Users, X } from 'lucide-react';
+import React, { useCallback, useState } from 'react';
+import { LogOut, Users, WifiOff, X } from 'lucide-react';
 import { useWatchParty } from '../hooks/useWatchParty';
 import { ChatPanel } from './ChatPanel';
-import { ControlBar } from './ControlBar';
-import { DebugPanel } from './DebugPanel';
-import { FloatingCameras } from './FloatingCameras';
 import { ParticipantsPanel } from './ParticipantsPanel';
 import { VideoStage } from './VideoStage';
 
@@ -12,8 +9,6 @@ interface RoomPageProps {
   roomId: string;
   displayName: string;
   participantId: string;
-  initialMicOn: boolean;
-  initialCamOn: boolean;
   onLeave: () => void;
 }
 
@@ -21,140 +16,52 @@ export const RoomPage: React.FC<RoomPageProps> = ({
   roomId,
   displayName,
   participantId,
-  initialMicOn,
-  initialCamOn,
   onLeave,
 }) => {
-  const [isChatOpen, setIsChatOpen] = useState(false);
   const [showParticipants, setShowParticipants] = useState(false);
-  const [showSourceInput, setShowSourceInput] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isFullscreenChatOpen, setIsFullscreenChatOpen] = useState(false);
 
-  const [localFileUrl, setLocalFileUrl] = useState<string | null>(null);
-  const [localFileName, setLocalFileName] = useState<string | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const isChatVisible = !isFullscreen || isFullscreenChatOpen;
 
   const {
-    socketId,
+    selfId,
+    isHost,
     joinError,
     roomState,
-    clockOffsetMs,
+    participants,
+    partnerOnline,
+    bothReady,
+    fileMismatchWarning,
+    serverClockOffsetMs,
     unreadCount,
-    isHost,
-    canControl,
-    micOn,
-    camOn,
-    quality,
-    mediaNotice,
-    clearMediaNotice,
-    localCamStream,
-    localCinemaStream,
-    remoteCamStreams,
-    remoteCinemaStream,
-    streamRevision,
-    debugInfo,
-    refreshDebugStats,
-    toggleMic,
-    toggleCam,
-    setQuality,
-    startScreenShare,
-    startLocalFileBroadcast,
-    stopCinemaStream,
-    setMediaSource,
-    emitPlaybackUpdate,
-    emitPlaybackHeartbeat,
-    toggleGuestControl,
+    isOnline,
+    connectionStatus,
+    notice,
+    clearNotice,
+    partnerToast,
+    clearPartnerToast,
+    reportLocalFile,
+    setBufferingState,
+    emitPlaybackAction,
     sendChatMessage,
     leaveRoom,
   } = useWatchParty({
     roomId,
     displayName,
     participantId,
-    initialMicOn,
-    initialCamOn,
-    isChatOpen,
+    isChatVisible,
   });
 
-  useEffect(() => {
-    return () => {
-      if (localFileUrl) {
-        URL.revokeObjectURL(localFileUrl);
-      }
-    };
-  }, [localFileUrl]);
-
-  const handleCopyInvite = useCallback(async () => {
-    const inviteUrl = `${window.location.origin}/room/${roomId}`;
-    try {
-      await navigator.clipboard.writeText(inviteUrl);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      const textarea = document.createElement('textarea');
-      textarea.value = inviteUrl;
-      textarea.style.position = 'fixed';
-      textarea.style.opacity = '0';
-      document.body.appendChild(textarea);
-      textarea.select();
-      try {
-        document.execCommand('copy');
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
-      } catch {
-        // ignore
-      }
-      document.body.removeChild(textarea);
+  const handleFullscreenChange = useCallback((fs: boolean) => {
+    setIsFullscreen(fs);
+    if (!fs) {
+      setIsFullscreenChatOpen(false);
     }
-  }, [roomId]);
-
-  const handleChooseFileClick = () => {
-    fileInputRef.current?.click();
-  };
-
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-
-    if (localFileUrl) {
-      URL.revokeObjectURL(localFileUrl);
-    }
-    const objUrl = URL.createObjectURL(file);
-    setLocalFileUrl(objUrl);
-    setLocalFileName(file.name);
-    setMediaSource({
-      type: 'webrtc-file',
-      title: file.name,
-    });
-  };
-
-  const handleScreenShareClick = () => {
-    if (
-      roomState?.mediaSource.type === 'webrtc-screen' &&
-      roomState.mediaSource.presenterId === socketId
-    ) {
-      stopCinemaStream(true);
-    } else {
-      if (localFileUrl) {
-        URL.revokeObjectURL(localFileUrl);
-        setLocalFileUrl(null);
-        setLocalFileName(null);
-      }
-      startScreenShare();
-    }
-  };
-
-  const handleStopCinema = () => {
-    if (localFileUrl) {
-      URL.revokeObjectURL(localFileUrl);
-      setLocalFileUrl(null);
-      setLocalFileName(null);
-    }
-    stopCinemaStream(true);
-  };
+  }, []);
 
   const handleLeave = () => {
-    leaveRoom();
+    void leaveRoom();
     onLeave();
   };
 
@@ -196,97 +103,77 @@ export const RoomPage: React.FC<RoomPageProps> = ({
     );
   }
 
-  const isScreenSharing =
-    roomState?.mediaSource.type === 'webrtc-screen' &&
-    roomState.mediaSource.presenterId === socketId;
-
-  const participants = roomState?.participants || [];
-
   return (
-    <div className="h-dvh w-full matte-canvas text-[#0D0D0D] flex flex-col p-2.5 sm:p-4 gap-2.5 sm:gap-3.5 overflow-hidden">
-      {/* Hidden File Input for Choose File */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="video/*"
-        onChange={handleFileChange}
-        className="hidden"
-      />
-
+    <div className="h-dvh w-full matte-canvas text-[#0D0D0D] flex flex-col p-2.5 sm:p-4 gap-2 sm:gap-3 overflow-hidden pb-[max(0.625rem,env(safe-area-inset-bottom))]">
       {/* Top Matte Room Header */}
-      <header className="z-30 w-full px-1 sm:px-2 py-0.5 flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-3 sm:gap-4 min-w-0">
+      <header className="z-30 w-full px-1 sm:px-2 py-0.5 flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 sm:gap-3.5 min-w-0">
           <span className="font-display text-xs sm:text-sm font-extrabold uppercase tracking-[0.1em] text-[#0D0D0D] whitespace-nowrap shrink-0">
             ZARKO STUDIO
           </span>
           <span className="hidden sm:inline text-[#0D0D0D]/30" aria-hidden="true">
             /
           </span>
-          <div className="flex items-center gap-1.5 min-w-0">
-            <span className="w-1.5 h-1.5 rounded-full coral-glow-dot shrink-0" aria-hidden="true" />
-            <span className="text-xs font-mono-tabular font-medium text-[#0D0D0D]/80 truncate">
-              {roomId}
-            </span>
-          </div>
+          <span className="text-xs font-mono-tabular font-medium text-[#0D0D0D]/80 truncate">
+            {roomId}
+          </span>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          {isHost && (
-            <button
-              type="button"
-              onClick={() => toggleGuestControl(!roomState?.guestsCanControl)}
-              title="Allow or disallow guests to control playback"
-              className="hidden md:inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-transparent hover:bg-[#0D0D0D]/5 border border-[#0D0D0D]/35 text-xs font-medium text-[#0D0D0D] transition-colors whitespace-nowrap shrink-0"
-            >
-              {roomState?.guestsCanControl ? (
-                <>
-                  <Unlock className="w-3.5 h-3.5" />
-                  <span>Guests Can Control</span>
-                </>
-              ) : (
-                <>
-                  <Lock className="w-3.5 h-3.5" />
-                  <span>Host Control Only</span>
-                </>
-              )}
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={handleCopyInvite}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full glossy-black-btn text-xs font-medium text-[#CBCFCD] transition-all duration-150 whitespace-nowrap shrink-0 min-h-[38px]"
-          >
-            {copied ? <Check className="w-3.5 h-3.5 text-[#F2644E]" /> : <Copy className="w-3.5 h-3.5" />}
-            <span className="hidden sm:inline">{copied ? 'Link copied' : 'Copy Invite Link'}</span>
-            <span className="sm:hidden">{copied ? 'Link copied' : 'Invite'}</span>
-          </button>
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {/* Partner online/offline pill */}
+          <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#2A2D2C] border border-[#0D0D0D]/30 text-[11px] sm:text-xs font-medium text-[#CBCFCD] whitespace-nowrap">
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                partnerOnline ? 'coral-glow-dot' : 'bg-[#CBCFCD]/40'
+              }`}
+              aria-hidden="true"
+            />
+            <span>{partnerOnline ? 'Partner online' : 'Partner offline'}</span>
+          </div>
 
           <button
             type="button"
             onClick={() => setShowParticipants(true)}
-            aria-label="Participants and room settings"
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-transparent hover:bg-[#0D0D0D]/5 border border-[#0D0D0D]/35 text-xs font-medium text-[#0D0D0D] transition-colors whitespace-nowrap shrink-0 min-h-[38px]"
+            aria-label="Participants"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-transparent hover:bg-[#0D0D0D]/5 border border-[#0D0D0D]/35 text-xs font-medium text-[#0D0D0D] transition-colors whitespace-nowrap shrink-0 min-h-[34px]"
           >
             <Users className="w-3.5 h-3.5" />
             <span className="font-mono-tabular">{participants.length || 1}</span>
           </button>
+
+          <button
+            type="button"
+            onClick={handleLeave}
+            aria-label="Leave room"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full glossy-black-btn text-xs font-medium text-[#CBCFCD] transition-colors whitespace-nowrap shrink-0 min-h-[34px]"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Leave</span>
+          </button>
         </div>
       </header>
 
-      {/* Media / Permission Notice Banner */}
-      {(mediaNotice || joinError) && (
-        <div className="z-30 rounded-full glossy-surface border border-[#CBCFCD]/20 px-4 py-2 flex items-center justify-between gap-3 text-xs text-[#CBCFCD] shrink-0">
-          <div className="flex items-center gap-2">
-            <span className="w-1.5 h-1.5 rounded-full coral-glow-dot shrink-0" aria-hidden="true" />
-            <span>{joinError || mediaNotice}</span>
+      {/* Reconnecting / Error Banner */}
+      {(!isOnline || connectionStatus === 'reconnecting' || notice) && (
+        <div className="z-30 rounded-full glossy-surface border border-[#CBCFCD]/20 px-4 py-1.5 flex items-center justify-between gap-3 text-xs text-[#CBCFCD] shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            {!isOnline || connectionStatus === 'reconnecting' ? (
+              <WifiOff className="w-3.5 h-3.5 text-[#F2644E] shrink-0" />
+            ) : (
+              <span className="w-1.5 h-1.5 rounded-full coral-glow-dot shrink-0" aria-hidden="true" />
+            )}
+            <span className="truncate">
+              {!isOnline || connectionStatus === 'reconnecting'
+                ? 'Connection lost — reconnecting to room...'
+                : notice}
+            </span>
           </div>
-          {mediaNotice && (
+          {notice && isOnline && connectionStatus === 'connected' && (
             <button
               type="button"
-              onClick={clearMediaNotice}
+              onClick={clearNotice}
               aria-label="Dismiss notice"
-              className="p-1 rounded-full hover:bg-[#CBCFCD]/15"
+              className="p-1 rounded-full hover:bg-[#CBCFCD]/15 shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -294,92 +181,62 @@ export const RoomPage: React.FC<RoomPageProps> = ({
         </div>
       )}
 
-      {/* Center Stage + Floating Cameras + Side Chat */}
-      <div className="relative flex-1 min-h-0 flex gap-2.5 sm:gap-3.5 overflow-hidden">
-        <main className="relative flex-1 min-w-0 min-h-0 flex flex-col">
+      {/* Main Layout: Video on Top / Left, Chat Directly Visible Below / Right */}
+      <div className="relative flex-1 min-h-0 flex flex-col lg:flex-row gap-2.5 sm:gap-3.5 overflow-hidden">
+        <main className="relative w-full h-[46dvh] sm:h-[52dvh] lg:h-full lg:flex-1 min-w-0 min-h-[240px] flex flex-col shrink-0 lg:shrink">
           <VideoStage
-            mediaSource={roomState?.mediaSource || { type: 'none' }}
+            participantId={selfId}
+            isHost={isHost}
+            participants={participants}
             playback={
               roomState?.playback || {
                 isPlaying: false,
-                position: 0,
+                currentTime: 0,
                 playbackRate: 1,
                 updatedAt: Date.now(),
+                updatedById: '',
+                updatedByName: 'Partner',
+                action: 'init',
+                actionId: 'init',
+                pausedForBuffer: false,
               }
             }
-            clockOffsetMs={clockOffsetMs}
-            isHost={isHost}
-            canControl={canControl}
-            socketId={socketId}
-            localFileUrl={localFileUrl}
-            localFileName={localFileName}
-            localCinemaStream={localCinemaStream}
-            remoteCinemaStream={remoteCinemaStream}
-            streamRevision={streamRevision}
-            showSourceInput={showSourceInput}
-            onCloseSourceInput={() => setShowSourceInput(false)}
-            onSetMediaSource={setMediaSource}
-            onPlaybackUpdate={emitPlaybackUpdate}
-            onPlaybackHeartbeat={emitPlaybackHeartbeat}
-            onChooseFileClick={handleChooseFileClick}
-            onStartScreenShare={handleScreenShareClick}
-            onStopCinemaStream={handleStopCinema}
-            onLocalFileStreamReady={startLocalFileBroadcast}
-          />
-
-          <FloatingCameras
-            participants={participants}
-            socketId={socketId}
-            localCamStream={localCamStream}
-            remoteCamStreams={remoteCamStreams}
-            streamRevision={streamRevision}
+            serverClockOffsetMs={serverClockOffsetMs}
+            bothReady={bothReady}
+            partnerOnline={partnerOnline}
+            fileMismatchWarning={fileMismatchWarning}
+            partnerToast={partnerToast}
+            messages={roomState?.messages || []}
+            unreadCount={unreadCount}
+            isFullscreenChatOpen={isFullscreenChatOpen}
+            onFullscreenChange={handleFullscreenChange}
+            onToggleFullscreenChat={() => setIsFullscreenChatOpen((o) => !o)}
+            onSendMessage={sendChatMessage}
+            onReportLocalFile={reportLocalFile}
+            onSetBufferingState={setBufferingState}
+            onEmitPlaybackAction={emitPlaybackAction}
+            onDismissToast={clearPartnerToast}
           />
         </main>
 
-        <ChatPanel
-          isOpen={isChatOpen}
-          messages={roomState?.messages || []}
-          socketId={socketId}
-          onSendMessage={sendChatMessage}
-          onClose={() => setIsChatOpen(false)}
-        />
+        <div className="flex-1 lg:flex-none lg:h-full min-h-[180px] flex">
+          <ChatPanel
+            variant="inline"
+            messages={roomState?.messages || []}
+            selfId={selfId}
+            onSendMessage={sendChatMessage}
+          />
+        </div>
       </div>
 
-      {/* Bottom Glossy Control Bar */}
-      <ControlBar
-        micOn={micOn}
-        camOn={camOn}
-        isScreenSharing={isScreenSharing}
-        canControl={canControl}
-        quality={quality}
-        isChatOpen={isChatOpen}
-        unreadCount={unreadCount}
-        onToggleMic={toggleMic}
-        onToggleCam={toggleCam}
-        onScreenShareClick={handleScreenShareClick}
-        onChooseFileClick={handleChooseFileClick}
-        onToggleSourceInput={() => setShowSourceInput((s) => !s)}
-        onChangeQuality={setQuality}
-        onToggleChat={() => setIsChatOpen((o) => !o)}
-        onLeaveRoom={handleLeave}
-      />
-
-      {/* Participants Modal / Drawer */}
+      {/* Participants Modal */}
       <ParticipantsPanel
         isOpen={showParticipants}
         roomId={roomId}
         participants={participants}
-        socketId={socketId}
-        isHost={isHost}
-        guestsCanControl={Boolean(roomState?.guestsCanControl)}
-        copied={copied}
-        onCopyInvite={handleCopyInvite}
-        onToggleGuestControl={toggleGuestControl}
+        selfId={selfId}
         onClose={() => setShowParticipants(false)}
       />
-
-      {/* Floating Debug Button & Overlay */}
-      <DebugPanel debugInfo={debugInfo} onRefreshStats={refreshDebugStats} />
     </div>
   );
 };

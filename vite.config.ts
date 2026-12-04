@@ -6,10 +6,6 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
-    // Expose VITE_* plus the TURN_* variables (TURN_SERVER_URL, TURN_USERNAME,
-    // TURN_CREDENTIAL) set in Netlify so the browser can use the TURN relay.
-    // Other variables (e.g. GEMINI_API_KEY) are still never bundled.
-    envPrefix: ['VITE_', 'TURN_'],
     plugins: [
       react(),
       tailwindcss(),
