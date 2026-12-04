@@ -10,6 +10,7 @@ import {
   Minimize,
   Pause,
   Play,
+  RefreshCw,
   RotateCcw,
   RotateCw,
   Volume2,
@@ -17,7 +18,6 @@ import {
 } from 'lucide-react';
 import type {
   ChatMessage,
-  Participant,
   ParticipantFileInfo,
   PlaybackAction,
   PlaybackState,
@@ -26,15 +26,11 @@ import { ChatPanel } from './ChatPanel';
 
 interface VideoStageProps {
   participantId: string;
-  isHost: boolean;
-  participants: Participant[];
-  playback: PlaybackState;
-  serverClockOffsetMs: number;
-  clockOffsetReliable: boolean;
   bothReady: boolean;
   partnerOnline: boolean;
   fileMismatchWarning: string | null;
   partnerToast: string | null;
+  playback: PlaybackState | null;
   messages: ChatMessage[];
   unreadCount: number;
   isFullscreenChatOpen: boolean;
@@ -42,14 +38,12 @@ interface VideoStageProps {
   onToggleFullscreenChat: () => void;
   onSendMessage: (text: string) => void;
   onReportLocalFile: (info: ParticipantFileInfo | null) => Promise<void>;
-  onSetBufferingState: (buffering: boolean) => Promise<void>;
   onEmitPlaybackAction: (
     action: PlaybackAction,
     payload: {
       isPlaying: boolean;
       currentTime: number;
       playbackRate: number;
-      pausedForBuffer?: boolean;
     }
   ) => Promise<void>;
   onDismissToast: () => void;
@@ -69,12 +63,8 @@ type OrientationWithLock = ScreenOrientation & {
 };
 
 const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5];
-const DRIFT_CHECK_INTERVAL_MS = 5000;
-const DRIFT_TOLERANCE_SEC = 3.0;
-const DRIFT_COOLDOWN_MS = 5000;
-const BUFFER_STALL_THRESHOLD_MS = 2200;
-const BUFFER_COOLDOWN_MS = 8000;
-const CONTROLS_AUTOHIDE_MS = 3000;
+const APPLYING_REMOTE_RESET_MS = 500;
+const CONTROLS_AUTOHIDE_MS = 5000;
 
 function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '00:00';
@@ -86,16 +76,10 @@ function formatTime(seconds: number): string {
   return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${mins}:${pad(secs)}`;
 }
 
-function getExpectedTime(
-  playback: PlaybackState,
-  serverClockOffsetMs: number,
-  clockOffsetReliable: boolean
-): number {
-  if (!playback.isPlaying) return playback.currentTime;
-  if (!clockOffsetReliable) return playback.currentTime;
-  const serverNow = Date.now() + serverClockOffsetMs;
-  const elapsedSec = Math.max(0, (serverNow - playback.updatedAt) / 1000);
-  return Math.max(0, playback.currentTime + elapsedSec * playback.playbackRate);
+function clampVideoTime(seconds: number, video: HTMLVideoElement | null): number {
+  const maxDur =
+    video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
+  return Math.min(maxDur, Math.max(0, seconds));
 }
 
 function getNativeFullscreenElement(): Element | null {
@@ -110,7 +94,7 @@ async function lockLandscapeOrientation(): Promise<void> {
       await orientation.lock('landscape');
     }
   } catch {
-    // Ignore unsupported devices/browsers (desktop, iOS Safari, etc.)
+    // Ignore unsupported browsers/devices
   }
 }
 
@@ -127,15 +111,11 @@ function unlockOrientation(): void {
 
 export const VideoStage: React.FC<VideoStageProps> = ({
   participantId,
-  isHost,
-  participants,
-  playback,
-  serverClockOffsetMs,
-  clockOffsetReliable,
   bothReady,
   partnerOnline,
   fileMismatchWarning,
   partnerToast,
+  playback,
   messages,
   unreadCount,
   isFullscreenChatOpen,
@@ -143,7 +123,6 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   onToggleFullscreenChat,
   onSendMessage,
   onReportLocalFile,
-  onSetBufferingState,
   onEmitPlaybackAction,
   onDismissToast,
 }) => {
@@ -151,31 +130,22 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Sync & anti-echo refs (never trigger re-renders)
+  // Strict anti-echo & ordering refs
   const isApplyingRemoteRef = useRef(false);
   const remoteApplyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const isDraggingSeekRef = useRef(false);
-  const isVideoSeekingRef = useRef(false);
-  const lastRemoteOrCorrectionAtRef = useRef(0);
-  const lastAppliedActionIdRef = useRef<string | null>(null);
+  const appliedUpdateIdsRef = useRef<Set<string>>(new Set());
   const lastAppliedSeqRef = useRef<number>(0);
   const lastAppliedUpdatedAtRef = useRef<number>(0);
 
-  // Buffering refs
-  const bufferWaitTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const isLocalBufferingRef = useRef(false);
-  const lastBufferEventAtRef = useRef(0);
-  const resumedForPauseActionIdRef = useRef<string | null>(null);
+  // Latest prop refs (so effects never re-subscribe or re-run unnecessarily)
+  const participantIdRef = useRef(participantId);
+  const bothReadyRef = useRef(bothReady);
+  const playbackRef = useRef<PlaybackState | null>(playback);
+  const partnerToastRef = useRef<string | null>(partnerToast);
+  const isFullscreenChatOpenRef = useRef(isFullscreenChatOpen);
 
-  // Latest prop refs for stable drift-check interval
-  const playbackRef = useRef(playback);
-  const serverClockOffsetMsRef = useRef(serverClockOffsetMs);
-  const clockOffsetReliableRef = useRef(clockOffsetReliable);
-  const isPartnerBufferingRef = useRef(false);
-
-  // Tap / Fullscreen controls refs
-  const lastTapTimeRef = useRef(0);
-  const singleTapTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  // Single timer ref for fullscreen controls auto-hide
   const controlsAutoHideTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const [selectedFile, setSelectedFile] = useState<{
@@ -185,6 +155,8 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   } | null>(null);
   const [localReady, setLocalReady] = useState(false);
   const [videoError, setVideoError] = useState<string | null>(null);
+  const [localIsPlaying, setLocalIsPlaying] = useState(false);
+  const [localRate, setLocalRate] = useState(1);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [seekPreviewTime, setSeekPreviewTime] = useState<number | null>(null);
@@ -196,25 +168,75 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
 
   const isFullscreen = isNativeFullscreen || isPseudoFullscreen;
-  const partnerBuffering = participants.find(
-    (p) => p.id !== participantId && Boolean(p.fileInfo?.buffering)
-  );
 
+  participantIdRef.current = participantId;
+  bothReadyRef.current = bothReady;
   playbackRef.current = playback;
-  serverClockOffsetMsRef.current = serverClockOffsetMs;
-  clockOffsetReliableRef.current = clockOffsetReliable;
-  isPartnerBufferingRef.current = Boolean(partnerBuffering);
+  partnerToastRef.current = partnerToast;
+  isFullscreenChatOpenRef.current = isFullscreenChatOpen;
+
+  // Helper: clear single controls auto-hide timer
+  const clearControlsAutoHide = useCallback(() => {
+    if (controlsAutoHideTimerRef.current) {
+      clearTimeout(controlsAutoHideTimerRef.current);
+      controlsAutoHideTimerRef.current = undefined;
+    }
+  }, []);
+
+  // Helper: schedule a fresh 5-second auto-hide timer (clears any previous timer first)
+  const scheduleControlsAutoHide = useCallback(() => {
+    clearControlsAutoHide();
+    controlsAutoHideTimerRef.current = setTimeout(() => {
+      controlsAutoHideTimerRef.current = undefined;
+      if (
+        isDraggingSeekRef.current ||
+        Boolean(partnerToastRef.current) ||
+        isFullscreenChatOpenRef.current
+      ) {
+        scheduleControlsAutoHide();
+        return;
+      }
+      setFullscreenControlsVisible(false);
+    }, CONTROLS_AUTOHIDE_MS);
+  }, [clearControlsAutoHide]);
+
+  // Reset the 5s timer on any control interaction while in fullscreen
+  const notifyControlsInteraction = useCallback(() => {
+    if (!isFullscreen) return;
+    setFullscreenControlsVisible(true);
+    scheduleControlsAutoHide();
+  }, [isFullscreen, scheduleControlsAutoHide]);
 
   useEffect(() => {
     onFullscreenChange(isFullscreen);
     if (isFullscreen) {
       setFullscreenControlsVisible(true);
+      scheduleControlsAutoHide();
     } else {
+      clearControlsAutoHide();
       unlockOrientation();
     }
-  }, [isFullscreen, onFullscreenChange]);
+  }, [isFullscreen, onFullscreenChange, scheduleControlsAutoHide, clearControlsAutoHide]);
 
-  // Listen to native fullscreen changes (including Esc and mobile system back gesture)
+  // Keep controls visible while partner toast or fullscreen chat is active; start 5s countdown once dismissed
+  useEffect(() => {
+    if (!isFullscreen) return;
+    if (partnerToast || isFullscreenChatOpen) {
+      if (fullscreenControlsVisible) {
+        scheduleControlsAutoHide();
+      }
+    } else if (fullscreenControlsVisible) {
+      scheduleControlsAutoHide();
+    }
+  }, [
+    partnerToast,
+    isFullscreenChatOpen,
+    isFullscreen,
+    fullscreenControlsVisible,
+    scheduleControlsAutoHide,
+  ]);
+
+  // Listen to native fullscreen changes (Esc / mobile back gesture)
   useEffect(() => {
     const handleFsChange = () => {
       const active = Boolean(getNativeFullscreenElement());
@@ -238,197 +260,139 @@ export const VideoStage: React.FC<VideoStageProps> = ({
         URL.revokeObjectURL(selectedFile.url);
       }
       if (remoteApplyTimerRef.current) clearTimeout(remoteApplyTimerRef.current);
-      if (bufferWaitTimerRef.current) clearTimeout(bufferWaitTimerRef.current);
-      if (singleTapTimerRef.current) clearTimeout(singleTapTimerRef.current);
-      if (controlsAutoHideTimerRef.current) clearTimeout(controlsAutoHideTimerRef.current);
+      clearControlsAutoHide();
       unlockOrientation();
     };
-  }, [selectedFile]);
+  }, [selectedFile, clearControlsAutoHide]);
 
-  // 3-second auto-hide for custom controls in fullscreen
-  const resetControlsAutoHide = useCallback(() => {
-    if (controlsAutoHideTimerRef.current) {
-      clearTimeout(controlsAutoHideTimerRef.current);
-      controlsAutoHideTimerRef.current = undefined;
-    }
-    if (!isFullscreen || !fullscreenControlsVisible || isFullscreenChatOpen) {
-      return;
-    }
-    controlsAutoHideTimerRef.current = setTimeout(() => {
-      if (!isDraggingSeekRef.current) {
-        setFullscreenControlsVisible(false);
-      }
-    }, CONTROLS_AUTOHIDE_MS);
-  }, [isFullscreen, fullscreenControlsVisible, isFullscreenChatOpen]);
-
-  useEffect(() => {
-    resetControlsAutoHide();
-    return () => {
-      if (controlsAutoHideTimerRef.current) {
-        clearTimeout(controlsAutoHideTimerRef.current);
-      }
-    };
-  }, [resetControlsAutoHide]);
-
-  const beginRemoteApply = useCallback(() => {
+  // Set isApplyingRemote = true and reset ~500 ms after the last resulting native video event
+  const scheduleApplyingRemoteReset = useCallback(() => {
     isApplyingRemoteRef.current = true;
-    if (remoteApplyTimerRef.current) clearTimeout(remoteApplyTimerRef.current);
-    // Safety net: clear flag after 450ms if a browser event doesn't fire
+    if (remoteApplyTimerRef.current) {
+      clearTimeout(remoteApplyTimerRef.current);
+    }
     remoteApplyTimerRef.current = setTimeout(() => {
+      remoteApplyTimerRef.current = undefined;
       isApplyingRemoteRef.current = false;
-    }, 450);
+    }, APPLYING_REMOTE_RESET_MS);
   }, []);
 
-  const finishRemoteApplySoon = useCallback(() => {
-    if (!isApplyingRemoteRef.current) return;
-    if (remoteApplyTimerRef.current) clearTimeout(remoteApplyTimerRef.current);
-    remoteApplyTimerRef.current = setTimeout(() => {
-      isApplyingRemoteRef.current = false;
-    }, 80);
-  }, []);
-
-  const applyRemotePlaybackToVideo = useCallback(
-    (pb: PlaybackState, forceSeek: boolean) => {
-      const video = videoRef.current;
-      if (!video || !localReady) return;
-
-      beginRemoteApply();
-      lastRemoteOrCorrectionAtRef.current = Date.now();
-
-      const rawExpected = getExpectedTime(
-        pb,
-        serverClockOffsetMsRef.current,
-        clockOffsetReliableRef.current
-      );
-      const maxDur =
-        Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
-      const expected = Math.min(maxDur, Math.max(0, rawExpected));
-
-      if (Math.abs(video.playbackRate - pb.playbackRate) > 0.01) {
-        video.playbackRate = pb.playbackRate;
-      }
-
-      const diff = Math.abs(expected - (video.currentTime || 0));
-      if (forceSeek || diff > 1.2) {
-        video.currentTime = expected;
-        setCurrentTime(expected);
-      }
-
-      if (pb.isPlaying && bothReady) {
-        if (video.paused) {
-          video
-            .play()
-            .then(() => {
-              setAutoplayBlocked(false);
-            })
-            .catch(() => {
-              setAutoplayBlocked(true);
-            });
-        } else {
-          setAutoplayBlocked(false);
-        }
-      } else {
-        if (!video.paused) {
-          video.pause();
-        }
-        setAutoplayBlocked(false);
-      }
-    },
-    [beginRemoteApply, bothReady, localReady]
-  );
-
-  // Apply ONLY genuine remote playback updates (never echo our own writes or stale updates)
+  // Pause locally if partner disconnects/unreadies (purely local safety, never writes to Firestore)
   useEffect(() => {
-    if (!localReady) return;
+    if (!bothReady && localReady) {
+      const video = videoRef.current;
+      if (video && !video.paused) {
+        scheduleApplyingRemoteReset();
+        video.pause();
+        setLocalIsPlaying(false);
+      }
+    }
+  }, [bothReady, localReady, scheduleApplyingRemoteReset]);
 
-    // Ignore our own writes — user handlers already applied them directly to <video>
-    if (playback.updatedById && playback.updatedById === participantId) {
-      lastAppliedActionIdRef.current = playback.actionId;
+  // Apply ONLY genuine remote playback events (no periodic checks, no drift auto-correction)
+  useEffect(() => {
+    if (!localReady || !playback) return;
+    const video = videoRef.current;
+    if (!video) return;
+
+    // 1. Never apply our own writes
+    if (playback.updatedBy && playback.updatedBy === participantIdRef.current) {
+      appliedUpdateIdsRef.current.add(playback.updateId);
       lastAppliedSeqRef.current = Math.max(lastAppliedSeqRef.current, playback.seq);
       lastAppliedUpdatedAtRef.current = Math.max(
         lastAppliedUpdatedAtRef.current,
         playback.updatedAt
       );
-      // Still pause if room isn't ready yet (e.g. partner dropped)
-      if (!bothReady && videoRef.current && !videoRef.current.paused) {
-        beginRemoteApply();
-        videoRef.current.pause();
-      }
       return;
     }
 
-    const isSameAction =
-      Boolean(playback.actionId) && playback.actionId === lastAppliedActionIdRef.current;
+    // 2. Ignore already-applied updateId
+    if (playback.updateId && appliedUpdateIdsRef.current.has(playback.updateId)) {
+      return;
+    }
+
+    // 3. Ignore older updates
     const isOlderSeq = playback.seq < lastAppliedSeqRef.current;
-    const isOlderSameSeq =
+    const isSameSeqOlderTime =
       playback.seq === lastAppliedSeqRef.current &&
       playback.action !== 'init' &&
-      playback.updatedAt < lastAppliedUpdatedAtRef.current;
+      playback.updatedAt <= lastAppliedUpdatedAtRef.current;
 
-    if (isSameAction || isOlderSeq || isOlderSameSeq) {
-      if (!bothReady && videoRef.current && !videoRef.current.paused) {
-        beginRemoteApply();
-        videoRef.current.pause();
-      }
+    if (isOlderSeq || isSameSeqOlderTime) {
       return;
     }
 
-    lastAppliedActionIdRef.current = playback.actionId;
+    appliedUpdateIdsRef.current.add(playback.updateId);
     lastAppliedSeqRef.current = playback.seq;
     lastAppliedUpdatedAtRef.current = playback.updatedAt;
 
-    const forceSeek = playback.action === 'seek' || playback.action === 'buffer-pause';
-    applyRemotePlaybackToVideo(playback, forceSeek);
-  }, [
-    applyRemotePlaybackToVideo,
-    beginRemoteApply,
-    bothReady,
-    localReady,
-    participantId,
-    playback,
-  ]);
+    scheduleApplyingRemoteReset();
 
-  // Gentler 5-second drift correction:
-  // - Only while playing & not buffering & not seeking & clock offset is reliable
-  // - Only if diff > 3 seconds
-  // - Enforces 5-second cooldown after any remote update or correction
-  useEffect(() => {
-    if (!localReady || !bothReady || !playback.isPlaying) return;
+    if (playback.action === 'play') {
+      // Elapsed network delay only if < 2 seconds, otherwise no compensation
+      const delayMs = Date.now() - playback.updatedAt;
+      const compensationSec = delayMs > 0 && delayMs < 2000 ? delayMs / 1000 : 0;
+      const targetTime = clampVideoTime(playback.currentTime + compensationSec, video);
 
-    const timer = setInterval(() => {
-      const video = videoRef.current;
-      const pb = playbackRef.current;
-      if (!video || !pb.isPlaying) return;
-      if (!clockOffsetReliableRef.current) return;
-      if (
-        isApplyingRemoteRef.current ||
-        isDraggingSeekRef.current ||
-        isVideoSeekingRef.current ||
-        isLocalBufferingRef.current ||
-        isPartnerBufferingRef.current
-      ) {
-        return;
+      video.playbackRate = playback.playbackRate;
+      setLocalRate(playback.playbackRate);
+      video.currentTime = targetTime;
+      setCurrentTime(targetTime);
+
+      if (bothReadyRef.current) {
+        video
+          .play()
+          .then(() => {
+            setLocalIsPlaying(true);
+            setAutoplayBlocked(false);
+          })
+          .catch(() => {
+            setLocalIsPlaying(false);
+            setAutoplayBlocked(true);
+          });
       }
-      if (Date.now() - lastRemoteOrCorrectionAtRef.current < DRIFT_COOLDOWN_MS) {
-        return;
+    } else if (playback.action === 'pause') {
+      const targetTime = clampVideoTime(playback.currentTime, video);
+      video.pause();
+      setLocalIsPlaying(false);
+      setAutoplayBlocked(false);
+      video.playbackRate = playback.playbackRate;
+      setLocalRate(playback.playbackRate);
+      video.currentTime = targetTime;
+      setCurrentTime(targetTime);
+    } else if (playback.action === 'seek') {
+      // Set currentTime and keep current play or pause state
+      const targetTime = clampVideoTime(playback.currentTime, video);
+      video.playbackRate = playback.playbackRate;
+      setLocalRate(playback.playbackRate);
+      video.currentTime = targetTime;
+      setCurrentTime(targetTime);
+    } else if (playback.action === 'rate') {
+      video.playbackRate = playback.playbackRate;
+      setLocalRate(playback.playbackRate);
+    } else if (playback.action === 'init') {
+      const targetTime = clampVideoTime(playback.currentTime, video);
+      video.playbackRate = playback.playbackRate;
+      setLocalRate(playback.playbackRate);
+      video.currentTime = targetTime;
+      setCurrentTime(targetTime);
+      if (playback.isPlaying && bothReadyRef.current) {
+        video
+          .play()
+          .then(() => {
+            setLocalIsPlaying(true);
+            setAutoplayBlocked(false);
+          })
+          .catch(() => {
+            setLocalIsPlaying(false);
+            setAutoplayBlocked(true);
+          });
+      } else {
+        video.pause();
+        setLocalIsPlaying(false);
       }
-
-      const rawExpected = getExpectedTime(pb, serverClockOffsetMsRef.current, true);
-      const maxDur =
-        Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
-      const expected = Math.min(maxDur, Math.max(0, rawExpected));
-      const diff = Math.abs(expected - (video.currentTime || 0));
-
-      if (diff > DRIFT_TOLERANCE_SEC) {
-        beginRemoteApply();
-        lastRemoteOrCorrectionAtRef.current = Date.now();
-        video.currentTime = expected;
-        setCurrentTime(expected);
-      }
-    }, DRIFT_CHECK_INTERVAL_MS);
-
-    return () => clearInterval(timer);
-  }, [beginRemoteApply, bothReady, localReady, playback.isPlaying]);
+    }
+  }, [playback, localReady, scheduleApplyingRemoteReset]);
 
   // Keep local volume & muted applied
   useEffect(() => {
@@ -437,48 +401,6 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     video.volume = volume;
     video.muted = muted;
   }, [volume, muted, selectedFile]);
-
-  // Single-shot auto-resume after a buffer-pause once all participants finish buffering
-  useEffect(() => {
-    if (!playback.pausedForBuffer || playback.isPlaying || !bothReady || !localReady) return;
-    const anyoneBuffering = participants.some((p) => Boolean(p.fileInfo?.buffering));
-    if (anyoneBuffering) return;
-    if (resumedForPauseActionIdRef.current === playback.actionId) return;
-
-    const pauserStillHere = participants.some((p) => p.id === playback.updatedById);
-    const shouldThisClientResume =
-      playback.updatedById === participantId || (!pauserStillHere && isHost);
-
-    if (shouldThisClientResume) {
-      resumedForPauseActionIdRef.current = playback.actionId;
-      lastBufferEventAtRef.current = Date.now();
-      const resumeTime = playback.currentTime;
-      if (videoRef.current) {
-        beginRemoteApply();
-        videoRef.current.play().catch(() => setAutoplayBlocked(true));
-      }
-      void onEmitPlaybackAction('buffer-resume', {
-        isPlaying: true,
-        currentTime: resumeTime,
-        playbackRate: playback.playbackRate,
-        pausedForBuffer: false,
-      });
-    }
-  }, [
-    beginRemoteApply,
-    bothReady,
-    isHost,
-    localReady,
-    onEmitPlaybackAction,
-    participantId,
-    participants,
-    playback.actionId,
-    playback.currentTime,
-    playback.isPlaying,
-    playback.pausedForBuffer,
-    playback.playbackRate,
-    playback.updatedById,
-  ]);
 
   const handleChooseFileClick = () => {
     fileInputRef.current?.click();
@@ -496,11 +418,11 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     const objUrl = URL.createObjectURL(file);
     setSelectedFile({ name: file.name, size: file.size, url: objUrl });
     setLocalReady(false);
+    setLocalIsPlaying(false);
     setVideoError(null);
     setAutoplayBlocked(false);
     setDuration(0);
     setCurrentTime(0);
-    lastAppliedActionIdRef.current = null;
   };
 
   const handleLoadedMetadata = () => {
@@ -517,44 +439,56 @@ export const VideoStage: React.FC<VideoStageProps> = ({
       size: selectedFile.size,
       duration: dur,
       ready: true,
-      buffering: false,
     });
 
-    // Late joiner / reconnect immediate sync
-    beginRemoteApply();
-    lastRemoteOrCorrectionAtRef.current = Date.now();
-    lastAppliedActionIdRef.current = playback.actionId;
-    lastAppliedSeqRef.current = playback.seq;
-    lastAppliedUpdatedAtRef.current = playback.updatedAt;
+    // One-time initial placement to room state on file load
+    const pb = playbackRef.current;
+    if (!pb) return;
 
-    const expected = Math.min(
-      dur > 0 ? dur : Infinity,
-      Math.max(0, getExpectedTime(playback, serverClockOffsetMs, clockOffsetReliable))
-    );
-    video.currentTime = expected;
-    video.playbackRate = playback.playbackRate;
-    setCurrentTime(expected);
+    scheduleApplyingRemoteReset();
+    appliedUpdateIdsRef.current.add(pb.updateId);
+    lastAppliedSeqRef.current = Math.max(lastAppliedSeqRef.current, pb.seq);
+    lastAppliedUpdatedAtRef.current = Math.max(lastAppliedUpdatedAtRef.current, pb.updatedAt);
 
-    if (playback.isPlaying && bothReady) {
+    const compensationSec =
+      pb.isPlaying && Date.now() - pb.updatedAt > 0 && Date.now() - pb.updatedAt < 2000
+        ? (Date.now() - pb.updatedAt) / 1000
+        : 0;
+    const startTime = clampVideoTime(pb.currentTime + compensationSec, video);
+
+    video.playbackRate = pb.playbackRate;
+    setLocalRate(pb.playbackRate);
+    video.currentTime = startTime;
+    setCurrentTime(startTime);
+
+    if (pb.isPlaying && bothReadyRef.current) {
       video
         .play()
-        .then(() => setAutoplayBlocked(false))
-        .catch(() => setAutoplayBlocked(true));
+        .then(() => {
+          setLocalIsPlaying(true);
+          setAutoplayBlocked(false);
+        })
+        .catch(() => {
+          setLocalIsPlaying(false);
+          setAutoplayBlocked(true);
+        });
     } else {
       video.pause();
+      setLocalIsPlaying(false);
     }
   };
 
   const handleVideoError = () => {
     setLocalReady(false);
+    setLocalIsPlaying(false);
     setVideoError(
       'This browser could not play this movie file or codec. Try an MP4 (H.264/AAC) or WebM file.'
     );
     void onReportLocalFile(null);
   };
 
-  // Native <video> event listeners: ONLY update local UI state, NEVER write to Firestore,
-  // and ignore events while isApplyingRemoteRef is active
+  // Native <video> events ONLY update local UI and extend isApplyingRemoteRef reset timer.
+  // They NEVER write to shared Firestore state.
   const handleTimeUpdate = () => {
     const video = videoRef.current;
     if (!video || isDraggingSeekRef.current) return;
@@ -562,142 +496,91 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   };
 
   const handleNativePlay = () => {
+    setLocalIsPlaying(true);
     if (isApplyingRemoteRef.current) {
-      finishRemoteApplySoon();
+      scheduleApplyingRemoteReset();
     }
   };
 
   const handleNativePause = () => {
+    setLocalIsPlaying(false);
     if (isApplyingRemoteRef.current) {
-      finishRemoteApplySoon();
+      scheduleApplyingRemoteReset();
     }
   };
 
-  const handleNativeSeeking = () => {
-    isVideoSeekingRef.current = true;
-  };
-
-  const handleNativeSeeked = () => {
-    isVideoSeekingRef.current = false;
+  const handleNativeSeekingOrSeeked = () => {
     if (isApplyingRemoteRef.current) {
-      finishRemoteApplySoon();
+      scheduleApplyingRemoteReset();
     }
   };
 
   const handleNativeRateChange = () => {
-    if (isApplyingRemoteRef.current) {
-      finishRemoteApplySoon();
-    }
-  };
-
-  // Buffering: pause only if stalled > 2 seconds, with loop-prevention cooldown
-  const handleWaiting = () => {
     const video = videoRef.current;
-    if (
-      !video ||
-      !bothReady ||
-      !playbackRef.current.isPlaying ||
-      isDraggingSeekRef.current ||
-      isVideoSeekingRef.current ||
-      isApplyingRemoteRef.current ||
-      isLocalBufferingRef.current
-    ) {
-      return;
+    if (video) {
+      setLocalRate(video.playbackRate);
     }
-    if (Date.now() - lastBufferEventAtRef.current < BUFFER_COOLDOWN_MS) {
-      return;
-    }
-
-    if (bufferWaitTimerRef.current) clearTimeout(bufferWaitTimerRef.current);
-
-    bufferWaitTimerRef.current = setTimeout(() => {
-      const currentVideo = videoRef.current;
-      const latestPb = playbackRef.current;
-      if (
-        !currentVideo ||
-        currentVideo.readyState >= 3 ||
-        !latestPb.isPlaying ||
-        isDraggingSeekRef.current ||
-        isVideoSeekingRef.current ||
-        isApplyingRemoteRef.current
-      ) {
-        return;
-      }
-      isLocalBufferingRef.current = true;
-      lastBufferEventAtRef.current = Date.now();
-      beginRemoteApply();
-      currentVideo.pause();
-      void onSetBufferingState(true);
-      void onEmitPlaybackAction('buffer-pause', {
-        isPlaying: false,
-        currentTime: currentVideo.currentTime || 0,
-        playbackRate: latestPb.playbackRate,
-        pausedForBuffer: true,
-      });
-    }, BUFFER_STALL_THRESHOLD_MS);
-  };
-
-  const handleCanPlayOrPlaying = () => {
-    if (bufferWaitTimerRef.current) {
-      clearTimeout(bufferWaitTimerRef.current);
-      bufferWaitTimerRef.current = undefined;
-    }
-    if (isLocalBufferingRef.current) {
-      isLocalBufferingRef.current = false;
-      void onSetBufferingState(false);
+    if (isApplyingRemoteRef.current) {
+      scheduleApplyingRemoteReset();
     }
   };
 
-  // Explicit user actions -> update local video + write to shared Firestore state
+  // Real user actions -> update local <video> directly + write once to Firestore
   const handlePlayPause = () => {
     if (!bothReady || !localReady) return;
-    resetControlsAutoHide();
+    notifyControlsInteraction();
     const video = videoRef.current;
-    const pos = video ? video.currentTime || 0 : currentTime;
-    const nextPlaying = !playback.isPlaying;
+    if (!video) return;
 
-    if (video) {
-      beginRemoteApply();
-      if (nextPlaying) {
-        video
-          .play()
-          .then(() => setAutoplayBlocked(false))
-          .catch(() => setAutoplayBlocked(true));
-      } else {
-        video.pause();
-      }
+    const pos = video.currentTime || 0;
+    const nextPlaying = video.paused;
+    const rate = video.playbackRate || localRate;
+
+    scheduleApplyingRemoteReset();
+    if (nextPlaying) {
+      video
+        .play()
+        .then(() => {
+          setLocalIsPlaying(true);
+          setAutoplayBlocked(false);
+        })
+        .catch(() => {
+          setLocalIsPlaying(false);
+          setAutoplayBlocked(true);
+        });
+    } else {
+      video.pause();
+      setLocalIsPlaying(false);
+      setAutoplayBlocked(false);
     }
 
-    lastRemoteOrCorrectionAtRef.current = Date.now();
     void onEmitPlaybackAction(nextPlaying ? 'play' : 'pause', {
       isPlaying: nextPlaying,
       currentTime: pos,
-      playbackRate: playback.playbackRate,
-      pausedForBuffer: false,
+      playbackRate: rate,
     });
   };
 
   const handleSeekCommit = (targetTime: number) => {
     if (!bothReady || !localReady) return;
-    resetControlsAutoHide();
+    notifyControlsInteraction();
     const video = videoRef.current;
-    const maxDur = duration > 0 ? duration : Infinity;
-    const clamped = Math.min(maxDur, Math.max(0, targetTime));
+    const clamped = clampVideoTime(targetTime, video);
+    const rate = video?.playbackRate || localRate;
+    const isCurrentlyPlaying = video ? !video.paused : localIsPlaying;
 
     if (video) {
-      beginRemoteApply();
+      scheduleApplyingRemoteReset();
       video.currentTime = clamped;
     }
     setCurrentTime(clamped);
     setSeekPreviewTime(null);
     isDraggingSeekRef.current = false;
-    lastRemoteOrCorrectionAtRef.current = Date.now();
 
     void onEmitPlaybackAction('seek', {
-      isPlaying: playback.isPlaying,
+      isPlaying: isCurrentlyPlaying,
       currentTime: clamped,
-      playbackRate: playback.playbackRate,
-      pausedForBuffer: false,
+      playbackRate: rate,
     });
   };
 
@@ -708,28 +591,59 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
   const handleRateChange = (rate: number) => {
     if (!bothReady || !localReady) return;
-    resetControlsAutoHide();
+    notifyControlsInteraction();
     const video = videoRef.current;
     const pos = video ? video.currentTime || 0 : currentTime;
+    const isCurrentlyPlaying = video ? !video.paused : localIsPlaying;
+
     if (video) {
-      beginRemoteApply();
+      scheduleApplyingRemoteReset();
       video.playbackRate = rate;
     }
-    lastRemoteOrCorrectionAtRef.current = Date.now();
+    setLocalRate(rate);
+
     void onEmitPlaybackAction('rate', {
-      isPlaying: playback.isPlaying,
+      isPlaying: isCurrentlyPlaying,
       currentTime: pos,
       playbackRate: rate,
-      pausedForBuffer: playback.pausedForBuffer,
+    });
+  };
+
+  // Manual "Sync now" button: sends current local time and play state as a normal seek action
+  const handleSyncNow = () => {
+    if (!bothReady || !localReady) return;
+    notifyControlsInteraction();
+    const video = videoRef.current;
+    const pos = video ? video.currentTime || 0 : currentTime;
+    const isCurrentlyPlaying = video ? !video.paused : localIsPlaying;
+    const rate = video?.playbackRate || localRate;
+
+    void onEmitPlaybackAction('seek', {
+      isPlaying: isCurrentlyPlaying,
+      currentTime: pos,
+      playbackRate: rate,
     });
   };
 
   const handleTapToStart = () => {
     const video = videoRef.current;
+    const pb = playbackRef.current;
     if (!video) return;
     setAutoplayBlocked(false);
-    applyRemotePlaybackToVideo(playback, true);
-    video.play().catch(() => {});
+    scheduleApplyingRemoteReset();
+    if (pb) {
+      const delayMs = Date.now() - pb.updatedAt;
+      const comp = pb.isPlaying && delayMs > 0 && delayMs < 2000 ? delayMs / 1000 : 0;
+      const target = clampVideoTime(pb.currentTime + comp, video);
+      video.currentTime = target;
+      setCurrentTime(target);
+      video.playbackRate = pb.playbackRate;
+      setLocalRate(pb.playbackRate);
+    }
+    video
+      .play()
+      .then(() => setLocalIsPlaying(true))
+      .catch(() => setAutoplayBlocked(true));
   };
 
   const toggleFullscreen = useCallback(async () => {
@@ -777,45 +691,36 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     void lockLandscapeOrientation();
   }, [isFullscreen]);
 
-  // Single tap toggles custom overlay controls (auto-hide after 3s in fullscreen);
-  // Double tap toggles fullscreen on and off.
+  // Single tap on video viewport toggles controls immediately (never triggers play/pause)
   const handleViewportTap = (e: React.MouseEvent<HTMLDivElement>) => {
-    // Ignore clicks originating on interactive buttons/overlays
-    if ((e.target as HTMLElement).closest('button, input, select, aside')) {
+    if ((e.target as HTMLElement).closest('button, input, select, aside, [data-controls-overlay]')) {
       return;
     }
-    if (!selectedFile) return;
+    if (!isFullscreen || !selectedFile) return;
 
-    const now = Date.now();
-    if (now - lastTapTimeRef.current < 280) {
-      if (singleTapTimerRef.current) {
-        clearTimeout(singleTapTimerRef.current);
-        singleTapTimerRef.current = undefined;
-      }
-      lastTapTimeRef.current = 0;
-      void toggleFullscreen();
-      return;
+    if (fullscreenControlsVisible) {
+      clearControlsAutoHide();
+      setFullscreenControlsVisible(false);
+    } else {
+      setFullscreenControlsVisible(true);
+      scheduleControlsAutoHide();
     }
+  };
 
-    lastTapTimeRef.current = now;
-    if (singleTapTimerRef.current) {
-      clearTimeout(singleTapTimerRef.current);
+  // Desktop-only mouse hover resets timer; touch pointers are ignored so synthetic mousemove never fights taps
+  const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isFullscreen || e.pointerType !== 'mouse') return;
+    if (!fullscreenControlsVisible) {
+      setFullscreenControlsVisible(true);
     }
-    singleTapTimerRef.current = setTimeout(() => {
-      singleTapTimerRef.current = undefined;
-      if (isFullscreen) {
-        setFullscreenControlsVisible((visible) => !visible);
-      }
-    }, 280);
+    scheduleControlsAutoHide();
   };
 
   const displayedTime = seekPreviewTime !== null ? seekPreviewTime : currentTime;
 
   let readinessLabel = 'Choose the same movie file to start';
   if (localReady && bothReady) {
-    readinessLabel = partnerBuffering
-      ? `Waiting for ${partnerBuffering.name} to buffer...`
-      : 'Both ready';
+    readinessLabel = 'Both ready';
   } else if (localReady && !partnerOnline) {
     readinessLabel = 'File ready · Waiting for partner to join';
   } else if (localReady && !bothReady) {
@@ -825,10 +730,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   return (
     <div
       ref={stageRef}
-      onMouseMove={isFullscreen ? () => {
-        if (!fullscreenControlsVisible) setFullscreenControlsVisible(true);
-        resetControlsAutoHide();
-      } : undefined}
+      onPointerMove={handleStagePointerMove}
       className={
         isFullscreen
           ? 'fixed inset-0 z-[9999] w-screen h-[100dvh] bg-black flex flex-col overflow-hidden select-none text-[#CBCFCD]'
@@ -883,7 +785,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
         </div>
       )}
 
-      {/* Main Screening Viewport (100% black & full height in fullscreen) */}
+      {/* Main Screening Viewport (100% black & full height in fullscreen; native controls/gestures disabled) */}
       <div
         onClick={handleViewportTap}
         className={`relative flex-1 min-h-0 w-full flex items-center justify-center touch-manipulation ${
@@ -896,19 +798,19 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             src={selectedFile.url}
             playsInline
             controls={false}
+            disablePictureInPicture
+            disableRemotePlayback
             preload="metadata"
             onLoadedMetadata={handleLoadedMetadata}
             onTimeUpdate={handleTimeUpdate}
             onPlay={handleNativePlay}
             onPause={handleNativePause}
-            onSeeking={handleNativeSeeking}
-            onSeeked={handleNativeSeeked}
+            onEnded={handleNativePause}
+            onSeeking={handleNativeSeekingOrSeeked}
+            onSeeked={handleNativeSeekingOrSeeked}
             onRateChange={handleNativeRateChange}
-            onWaiting={handleWaiting}
-            onCanPlay={handleCanPlayOrPlaying}
-            onPlaying={handleCanPlayOrPlaying}
             onError={handleVideoError}
-            className="w-full h-full object-contain bg-black cursor-pointer"
+            className="w-full h-full object-contain bg-black pointer-events-none"
           />
         ) : (
           <div className="w-full max-w-md mx-auto px-5 py-6 text-center">
@@ -920,7 +822,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 PICK YOUR MOVIE FILE
               </h2>
               <p className="mt-2 text-xs sm:text-sm font-light text-[#CBCFCD]/75 leading-relaxed">
-                Select the same local video file on both devices. Nothing is uploaded — playback stays in sync automatically.
+                Select the same local video file on both devices. Nothing is uploaded — playback stays in sync on every play, pause, seek, or speed change.
               </p>
               <div className="mt-5 flex flex-col items-center">
                 <button
@@ -937,72 +839,79 @@ export const VideoStage: React.FC<VideoStageProps> = ({
           </div>
         )}
 
-        {/* Fullscreen Top Overlay Bar (auto-hides after 3s; shows unread badge subtly if hidden) */}
+        {/* Fullscreen Top Overlay Bar (smooth fade out after 5s, instant toggle on tap) */}
         {isFullscreen && (
           <>
-            {fullscreenControlsVisible ? (
-              <div
-                onClick={(e) => e.stopPropagation()}
-                onPointerDown={resetControlsAutoHide}
-                className="absolute top-0 inset-x-0 z-30 flex items-center justify-between gap-2 bg-gradient-to-b from-black/80 via-black/45 to-transparent px-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] pt-[max(0.75rem,env(safe-area-inset-top))] pb-6"
-              >
-                <div className="flex items-center gap-2 min-w-0">
-                  {bothReady ? (
-                    <CheckCircle2 className="w-3.5 h-3.5 text-[#F2644E] shrink-0" />
-                  ) : (
-                    <Clock className="w-3.5 h-3.5 text-[#CBCFCD]/70 shrink-0" />
-                  )}
-                  <span className="text-xs font-medium text-[#CBCFCD] truncate">
-                    {readinessLabel}
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      resetControlsAutoHide();
-                      onToggleFullscreenChat();
-                    }}
-                    className="relative inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#0D0D0D]/85 hover:bg-[#0D0D0D] border border-[#CBCFCD]/25 text-xs font-medium text-[#CBCFCD] transition-colors"
-                  >
-                    <MessageSquare className="w-3.5 h-3.5" />
-                    <span>Chat</span>
-                    {unreadCount > 0 && (
-                      <span className="min-w-[18px] h-[18px] px-1 rounded-full coral-glow-dot text-[10px] font-mono-tabular font-semibold text-[#0D0D0D] flex items-center justify-center">
-                        {unreadCount > 99 ? '99+' : unreadCount}
-                      </span>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => void toggleFullscreen()}
-                    aria-label="Exit fullscreen"
-                    className="w-8 h-8 rounded-full bg-[#0D0D0D]/85 hover:bg-[#0D0D0D] border border-[#CBCFCD]/25 flex items-center justify-center text-[#CBCFCD] transition-colors"
-                  >
-                    <Minimize className="w-3.5 h-3.5" />
-                  </button>
-                </div>
+            <div
+              data-controls-overlay
+              onClick={(e) => {
+                e.stopPropagation();
+                notifyControlsInteraction();
+              }}
+              onPointerDown={() => notifyControlsInteraction()}
+              className={`absolute top-0 inset-x-0 z-30 flex items-center justify-between gap-2 bg-gradient-to-b from-black/80 via-black/45 to-transparent px-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] pt-[max(0.75rem,env(safe-area-inset-top))] pb-6 transition-opacity duration-300 ${
+                fullscreenControlsVisible
+                  ? 'opacity-100 pointer-events-auto'
+                  : 'opacity-0 pointer-events-none'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {bothReady ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 text-[#F2644E] shrink-0" />
+                ) : (
+                  <Clock className="w-3.5 h-3.5 text-[#CBCFCD]/70 shrink-0" />
+                )}
+                <span className="text-xs font-medium text-[#CBCFCD] truncate">
+                  {readinessLabel}
+                </span>
               </div>
-            ) : (
-              unreadCount > 0 &&
-              !isFullscreenChatOpen && (
+
+              <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
                   onClick={() => {
-                    setFullscreenControlsVisible(true);
+                    notifyControlsInteraction();
                     onToggleFullscreenChat();
                   }}
-                  aria-label="Open unread chat messages"
-                  className="absolute top-[max(0.75rem,env(safe-area-inset-top))] right-[max(0.75rem,env(safe-area-inset-right))] z-30 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#0D0D0D]/80 border border-[#CBCFCD]/25 text-xs font-medium text-[#CBCFCD] shadow-lg"
+                  className="relative inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#0D0D0D]/85 hover:bg-[#0D0D0D] border border-[#CBCFCD]/25 text-xs font-medium text-[#CBCFCD] transition-colors"
                 >
                   <MessageSquare className="w-3.5 h-3.5" />
-                  <span className="min-w-[18px] h-[18px] px-1 rounded-full coral-glow-dot text-[10px] font-mono-tabular font-semibold text-[#0D0D0D] flex items-center justify-center">
-                    {unreadCount > 99 ? '99+' : unreadCount}
-                  </span>
+                  <span>Chat</span>
+                  {unreadCount > 0 && (
+                    <span className="min-w-[18px] h-[18px] px-1 rounded-full coral-glow-dot text-[10px] font-mono-tabular font-semibold text-[#0D0D0D] flex items-center justify-center">
+                      {unreadCount > 99 ? '99+' : unreadCount}
+                    </span>
+                  )}
                 </button>
-              )
+
+                <button
+                  type="button"
+                  onClick={() => void toggleFullscreen()}
+                  aria-label="Exit fullscreen"
+                  className="w-8 h-8 rounded-full bg-[#0D0D0D]/85 hover:bg-[#0D0D0D] border border-[#CBCFCD]/25 flex items-center justify-center text-[#CBCFCD] transition-colors"
+                >
+                  <Minimize className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {!fullscreenControlsVisible && unreadCount > 0 && !isFullscreenChatOpen && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setFullscreenControlsVisible(true);
+                  scheduleControlsAutoHide();
+                  onToggleFullscreenChat();
+                }}
+                aria-label="Open unread chat messages"
+                className="absolute top-[max(0.75rem,env(safe-area-inset-top))] right-[max(0.75rem,env(safe-area-inset-right))] z-30 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#0D0D0D]/80 border border-[#CBCFCD]/25 text-xs font-medium text-[#CBCFCD] shadow-lg"
+              >
+                <MessageSquare className="w-3.5 h-3.5" />
+                <span className="min-w-[18px] h-[18px] px-1 rounded-full coral-glow-dot text-[10px] font-mono-tabular font-semibold text-[#0D0D0D] flex items-center justify-center">
+                  {unreadCount > 99 ? '99+' : unreadCount}
+                </span>
+              </button>
             )}
           </>
         )}
@@ -1042,7 +951,10 @@ export const VideoStage: React.FC<VideoStageProps> = ({
         {partnerToast && (
           <button
             type="button"
-            onClick={onDismissToast}
+            onClick={(e) => {
+              e.stopPropagation();
+              onDismissToast();
+            }}
             className="absolute top-[max(0.75rem,env(safe-area-inset-top))] left-1/2 -translate-x-1/2 z-30 inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-[#2A2D2C]/95 border border-[#CBCFCD]/25 text-xs text-[#CBCFCD] shadow-lg backdrop-blur-sm whitespace-nowrap"
           >
             <span className="w-1.5 h-1.5 rounded-full coral-glow-dot shrink-0" aria-hidden="true" />
@@ -1065,12 +977,20 @@ export const VideoStage: React.FC<VideoStageProps> = ({
           </div>
         )}
 
-        {/* Fullscreen Auto-Hiding Bottom Transport Controls */}
-        {isFullscreen && fullscreenControlsVisible && (
+        {/* Fullscreen Auto-Hiding Bottom Transport Controls (smooth fade after 5s) */}
+        {isFullscreen && (
           <div
-            onClick={(e) => e.stopPropagation()}
-            onPointerDown={resetControlsAutoHide}
-            className="absolute bottom-0 inset-x-0 z-30 w-full bg-gradient-to-t from-black/90 via-black/65 to-transparent pt-8 pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] flex flex-col gap-1.5"
+            data-controls-overlay
+            onClick={(e) => {
+              e.stopPropagation();
+              notifyControlsInteraction();
+            }}
+            onPointerDown={() => notifyControlsInteraction()}
+            className={`absolute bottom-0 inset-x-0 z-30 w-full bg-gradient-to-t from-black/90 via-black/65 to-transparent pt-8 pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] flex flex-col gap-1.5 transition-opacity duration-300 ${
+              fullscreenControlsVisible
+                ? 'opacity-100 pointer-events-auto'
+                : 'opacity-0 pointer-events-none'
+            }`}
           >
             <div className="flex items-center gap-2.5">
               <span className="text-[11px] font-mono-tabular text-[#CBCFCD]/90 whitespace-nowrap shrink-0">
@@ -1085,10 +1005,11 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 disabled={!bothReady || !localReady || duration <= 0}
                 onPointerDown={() => {
                   isDraggingSeekRef.current = true;
-                  resetControlsAutoHide();
+                  notifyControlsInteraction();
                 }}
                 onChange={(e) => {
                   const val = Number(e.target.value);
+                  notifyControlsInteraction();
                   if (isDraggingSeekRef.current) {
                     setSeekPreviewTime(val);
                   } else {
@@ -1116,17 +1037,17 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             </div>
 
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 sm:gap-2">
+              <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto">
                 <button
                   type="button"
                   onClick={handlePlayPause}
                   disabled={!bothReady || !localReady}
-                  aria-label={playback.isPlaying ? 'Pause' : 'Play'}
+                  aria-label={localIsPlaying ? 'Pause' : 'Play'}
                   className={`w-9 h-9 rounded-full bg-[#0D0D0D]/85 hover:bg-[#0D0D0D] border border-[#CBCFCD]/25 flex items-center justify-center text-[#CBCFCD] transition-colors shrink-0 ${
                     !bothReady || !localReady ? 'opacity-40 cursor-not-allowed' : ''
                   }`}
                 >
-                  {playback.isPlaying ? (
+                  {localIsPlaying ? (
                     <Pause className="w-4 h-4" />
                   ) : (
                     <Play className="w-4 h-4" />
@@ -1160,7 +1081,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 </button>
 
                 <select
-                  value={playback.playbackRate}
+                  value={localRate}
                   disabled={!bothReady || !localReady}
                   onChange={(e) => handleRateChange(Number(e.target.value))}
                   aria-label="Playback speed"
@@ -1174,13 +1095,27 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                     </option>
                   ))}
                 </select>
+
+                <button
+                  type="button"
+                  onClick={handleSyncNow}
+                  disabled={!bothReady || !localReady}
+                  aria-label="Sync now"
+                  title="Send my current time to partner"
+                  className={`px-2.5 h-8 rounded-full bg-[#0D0D0D]/85 hover:bg-[#0D0D0D] border border-[#CBCFCD]/25 inline-flex items-center gap-1 text-[11px] font-medium text-[#CBCFCD] transition-colors whitespace-nowrap shrink-0 ${
+                    !bothReady || !localReady ? 'opacity-40 cursor-not-allowed' : ''
+                  }`}
+                >
+                  <RefreshCw className="w-3 h-3 text-[#F2644E]" />
+                  <span>Sync now</span>
+                </button>
               </div>
 
               <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
                 <button
                   type="button"
                   onClick={() => {
-                    resetControlsAutoHide();
+                    notifyControlsInteraction();
                     setMuted((m) => !m);
                   }}
                   aria-label={muted ? 'Unmute' : 'Mute'}
@@ -1200,7 +1135,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                   step={0.05}
                   value={muted ? 0 : volume}
                   onChange={(e) => {
-                    resetControlsAutoHide();
+                    notifyControlsInteraction();
                     const next = Number(e.target.value);
                     setVolume(next);
                     if (next > 0 && muted) setMuted(false);
@@ -1271,17 +1206,17 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
           {/* Transport Action Buttons */}
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 sm:gap-2">
+            <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto">
               <button
                 type="button"
                 onClick={handlePlayPause}
                 disabled={!bothReady || !localReady}
-                aria-label={playback.isPlaying ? 'Pause' : 'Play'}
+                aria-label={localIsPlaying ? 'Pause' : 'Play'}
                 className={`w-9 h-9 rounded-full bg-[#0D0D0D] hover:bg-[#0D0D0D]/80 border border-[#CBCFCD]/20 flex items-center justify-center text-[#CBCFCD] transition-colors shrink-0 ${
                   !bothReady || !localReady ? 'opacity-40 cursor-not-allowed' : ''
                 }`}
               >
-                {playback.isPlaying ? (
+                {localIsPlaying ? (
                   <Pause className="w-4 h-4" />
                 ) : (
                   <Play className="w-4 h-4" />
@@ -1317,7 +1252,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               </button>
 
               <select
-                value={playback.playbackRate}
+                value={localRate}
                 disabled={!bothReady || !localReady}
                 onChange={(e) => handleRateChange(Number(e.target.value))}
                 aria-label="Playback speed"
@@ -1331,6 +1266,20 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                   </option>
                 ))}
               </select>
+
+              <button
+                type="button"
+                onClick={handleSyncNow}
+                disabled={!bothReady || !localReady}
+                aria-label="Sync now"
+                title="Send my current time to partner"
+                className={`px-2.5 h-8 rounded-full bg-[#0D0D0D] hover:bg-[#0D0D0D]/80 border border-[#CBCFCD]/20 inline-flex items-center gap-1 text-[11px] font-medium text-[#CBCFCD] transition-colors whitespace-nowrap shrink-0 ${
+                  !bothReady || !localReady ? 'opacity-40 cursor-not-allowed' : ''
+                }`}
+              >
+                <RefreshCw className="w-3 h-3 text-[#F2644E]" />
+                <span>Sync now</span>
+              </button>
             </div>
 
             {/* Local-only Volume & Fullscreen */}

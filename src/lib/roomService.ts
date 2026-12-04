@@ -129,16 +129,15 @@ export async function createFirestoreRoom(
     active: true,
     maxParticipants: MAX_ROOM_PARTICIPANTS,
     playback: {
-      isPlaying: false,
-      currentTime: 0,
-      playbackRate: 1,
-      updatedAt: serverTimestamp(),
-      updatedById: hostId,
-      updatedByName: cleanHostName,
       action: 'init',
-      actionId: 'init',
+      currentTime: 0,
+      isPlaying: false,
+      playbackRate: 1,
+      updatedBy: hostId,
+      updatedByName: cleanHostName,
+      updateId: 'init',
+      updatedAt: serverTimestamp(),
       seq: 0,
-      pausedForBuffer: false,
     },
   });
 

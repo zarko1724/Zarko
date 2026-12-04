@@ -3,29 +3,20 @@ export interface ParticipantFileInfo {
   size: number;
   duration: number;
   ready: boolean;
-  buffering: boolean;
 }
 
-export type PlaybackAction =
-  | 'init'
-  | 'play'
-  | 'pause'
-  | 'seek'
-  | 'rate'
-  | 'buffer-pause'
-  | 'buffer-resume';
+export type PlaybackAction = 'init' | 'play' | 'pause' | 'seek' | 'rate';
 
 export interface PlaybackState {
-  isPlaying: boolean;
-  currentTime: number;
-  playbackRate: number;
-  updatedAt: number;
-  updatedById: string;
-  updatedByName: string;
   action: PlaybackAction;
-  actionId: string;
+  currentTime: number;
+  isPlaying: boolean;
+  playbackRate: number;
+  updatedBy: string;
+  updatedByName: string;
+  updateId: string;
+  updatedAt: number;
   seq: number;
-  pausedForBuffer?: boolean;
 }
 
 export interface Participant {

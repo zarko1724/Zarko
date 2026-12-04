@@ -1,5 +1,5 @@
 import React from 'react';
-import { CheckCircle2, Clock, Film, Loader2, X } from 'lucide-react';
+import { CheckCircle2, Clock, Film, X } from 'lucide-react';
 import type { Participant } from '../../shared/types';
 
 interface ParticipantsPanelProps {
@@ -67,7 +67,6 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({
           {participants.map((p) => {
             const isMe = p.id === selfId;
             const fileReady = Boolean(p.fileInfo?.ready);
-            const isBuffering = Boolean(p.fileInfo?.buffering);
 
             return (
               <li
@@ -94,12 +93,7 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({
                 </div>
 
                 <div className="shrink-0 flex items-center">
-                  {isBuffering ? (
-                    <span className="inline-flex items-center gap-1 text-[11px] text-[#F2644E]">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>Buffering</span>
-                    </span>
-                  ) : fileReady ? (
+                  {fileReady ? (
                     <span className="inline-flex items-center gap-1 text-[11px] text-[#CBCFCD]">
                       <CheckCircle2 className="w-3.5 h-3.5 text-[#F2644E]" />
                       <span>Ready</span>

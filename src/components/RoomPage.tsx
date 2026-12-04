@@ -31,15 +31,12 @@ export const RoomPage: React.FC<RoomPageProps> = ({
 
   const {
     selfId,
-    isHost,
     joinError,
     roomState,
     participants,
     partnerOnline,
     bothReady,
     fileMismatchWarning,
-    serverClockOffsetMs,
-    clockOffsetReliable,
     unreadCount,
     isOnline,
     connectionStatus,
@@ -48,7 +45,6 @@ export const RoomPage: React.FC<RoomPageProps> = ({
     partnerToast,
     clearPartnerToast,
     reportLocalFile,
-    setBufferingState,
     emitPlaybackAction,
     sendChatMessage,
     leaveRoom,
@@ -259,28 +255,11 @@ export const RoomPage: React.FC<RoomPageProps> = ({
         >
           <VideoStage
             participantId={selfId}
-            isHost={isHost}
-            participants={participants}
-            playback={
-              roomState?.playback || {
-                isPlaying: false,
-                currentTime: 0,
-                playbackRate: 1,
-                updatedAt: Date.now(),
-                updatedById: '',
-                updatedByName: 'Partner',
-                action: 'init',
-                actionId: 'init',
-                seq: 0,
-                pausedForBuffer: false,
-              }
-            }
-            serverClockOffsetMs={serverClockOffsetMs}
-            clockOffsetReliable={clockOffsetReliable}
             bothReady={bothReady}
             partnerOnline={partnerOnline}
             fileMismatchWarning={fileMismatchWarning}
             partnerToast={partnerToast}
+            playback={roomState?.playback ?? null}
             messages={roomState?.messages || []}
             unreadCount={unreadCount}
             isFullscreenChatOpen={isFullscreenChatOpen}
@@ -288,7 +267,6 @@ export const RoomPage: React.FC<RoomPageProps> = ({
             onToggleFullscreenChat={() => setIsFullscreenChatOpen((o) => !o)}
             onSendMessage={sendChatMessage}
             onReportLocalFile={reportLocalFile}
-            onSetBufferingState={setBufferingState}
             onEmitPlaybackAction={emitPlaybackAction}
             onDismissToast={clearPartnerToast}
           />

@@ -76,27 +76,50 @@ function formatShortTime(seconds: number): string {
 function parsePlayback(raw: unknown): PlaybackState {
   const data = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const updatedAtMs = parseTimestampMs(data.updatedAt) ?? Date.now();
+  const rawAction = typeof data.action === 'string' ? data.action : 'init';
+  const action: PlaybackAction =
+    rawAction === 'play' ||
+    rawAction === 'pause' ||
+    rawAction === 'seek' ||
+    rawAction === 'rate' ||
+    rawAction === 'init'
+      ? rawAction
+      : 'seek';
+
+  const updatedBy =
+    typeof data.updatedBy === 'string'
+      ? data.updatedBy
+      : typeof data.updatedById === 'string'
+        ? data.updatedById
+        : '';
+
+  const updateId =
+    typeof data.updateId === 'string'
+      ? data.updateId
+      : typeof data.actionId === 'string'
+        ? data.actionId
+        : 'init';
+
   return {
-    isPlaying: Boolean(data.isPlaying),
+    action,
     currentTime:
       typeof data.currentTime === 'number' && Number.isFinite(data.currentTime) && data.currentTime >= 0
         ? data.currentTime
         : typeof data.position === 'number' && Number.isFinite(data.position) && data.position >= 0
           ? data.position
           : 0,
+    isPlaying: Boolean(data.isPlaying),
     playbackRate:
       typeof data.playbackRate === 'number' &&
       Number.isFinite(data.playbackRate) &&
       data.playbackRate > 0
         ? data.playbackRate
         : 1,
-    updatedAt: updatedAtMs,
-    updatedById: typeof data.updatedById === 'string' ? data.updatedById : '',
+    updatedBy,
     updatedByName: typeof data.updatedByName === 'string' ? data.updatedByName : 'Partner',
-    action: (typeof data.action === 'string' ? data.action : 'init') as PlaybackAction,
-    actionId: typeof data.actionId === 'string' ? data.actionId : 'init',
+    updateId,
+    updatedAt: updatedAtMs,
     seq: typeof data.seq === 'number' && Number.isFinite(data.seq) ? data.seq : 0,
-    pausedForBuffer: Boolean(data.pausedForBuffer),
   };
 }
 
@@ -109,7 +132,6 @@ function parseFileInfo(raw: unknown): ParticipantFileInfo | null {
     size: typeof d.size === 'number' && Number.isFinite(d.size) ? d.size : 0,
     duration: typeof d.duration === 'number' && Number.isFinite(d.duration) ? d.duration : 0,
     ready: Boolean(d.ready),
-    buffering: Boolean(d.buffering),
   };
 }
 
@@ -124,8 +146,6 @@ export function useWatchParty({
   const [unreadCount, setUnreadCount] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
   const [partnerToast, setPartnerToast] = useState<string | null>(null);
-  const [serverClockOffsetMs, setServerClockOffsetMs] = useState(0);
-  const [clockOffsetReliable, setClockOffsetReliable] = useState(false);
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -133,14 +153,16 @@ export function useWatchParty({
     'connected'
   );
 
+  const displayNameRef = useRef(displayName);
+  displayNameRef.current = displayName;
+
   const roomStateRef = useRef<RoomState | null>(null);
   const rawParticipantsRef = useRef<Participant[]>([]);
-  const serverClockOffsetMsRef = useRef(0);
-  const clockOffsetReliableRef = useRef(false);
+  const serverClockOffsetRef = useRef(0);
   const isChatVisibleRef = useRef(isChatVisible);
   const seenMessageIdsRef = useRef<Set<string>>(new Set());
   const initialMessagesLoadedRef = useRef(false);
-  const lastActionIdRef = useRef<string | null>(null);
+  const seenUpdateIdsRef = useRef<Set<string>>(new Set());
   const lastAppliedSeqRef = useRef<number>(0);
   const lastAppliedUpdatedAtRef = useRef<number>(0);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -188,13 +210,15 @@ export function useWatchParty({
     };
   }, []);
 
-  // Join room, subscribe to room + participants + messages, maintain heartbeat
+  // Single Firestore subscription setup per room session — never re-created on UI renders
   useEffect(() => {
     let cancelled = false;
     cleanedUpRef.current = false;
     seenMessageIdsRef.current.clear();
+    seenUpdateIdsRef.current.clear();
     initialMessagesLoadedRef.current = false;
-    lastActionIdRef.current = null;
+    lastAppliedSeqRef.current = 0;
+    lastAppliedUpdatedAtRef.current = 0;
 
     const unsubscribers: Unsubscribe[] = [];
     let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
@@ -276,7 +300,7 @@ export function useWatchParty({
 
       const amHost = initialRoomData.hostId === participantId;
       const initialPlayback = parsePlayback(initialRoomData.playback);
-      lastActionIdRef.current = initialPlayback.actionId;
+      seenUpdateIdsRef.current.add(initialPlayback.updateId);
       lastAppliedSeqRef.current = initialPlayback.seq;
       lastAppliedUpdatedAtRef.current = initialPlayback.updatedAt;
 
@@ -293,7 +317,7 @@ export function useWatchParty({
       try {
         await setDoc(participantDocRef, {
           id: participantId,
-          name: displayName.trim().slice(0, 32) || 'Guest',
+          name: displayNameRef.current.trim().slice(0, 32) || 'Guest',
           isHost: amHost,
           joinedAt: Date.now(),
           lastSeen: serverTimestamp(),
@@ -335,20 +359,9 @@ export function useWatchParty({
           typeof selfDoc.lastSeen === 'number' &&
           selfDoc.lastSeen > 0
         ) {
-          const offset = selfDoc.lastSeen - Date.now();
-          if (
-            !clockOffsetReliableRef.current ||
-            Math.abs(offset - serverClockOffsetMsRef.current) > 1500
-          ) {
-            serverClockOffsetMsRef.current = offset;
-            setServerClockOffsetMs(offset);
-          }
-          if (!clockOffsetReliableRef.current) {
-            clockOffsetReliableRef.current = true;
-            setClockOffsetReliable(true);
-          }
+          serverClockOffsetRef.current = selfDoc.lastSeen - Date.now();
         }
-        const serverNow = Date.now() + serverClockOffsetMsRef.current;
+        const serverNow = Date.now() + serverClockOffsetRef.current;
         rawParticipantsRef.current = rawList;
 
         const activeParticipants = rawList.filter((p) => {
@@ -393,6 +406,7 @@ export function useWatchParty({
         }
       }, HEARTBEAT_INTERVAL_MS);
 
+      // ONE shared playback listener per room
       const unsubRoom = onSnapshot(
         roomDocRef,
         (snap) => {
@@ -402,7 +416,7 @@ export function useWatchParty({
           }
           setConnectionStatus(navigator.onLine ? 'connected' : 'reconnecting');
 
-          // Ignore local latency-compensated pending writes to avoid clock/echo jitter
+          // Ignore local uncommitted writes
           if (snap.metadata.hasPendingWrites) {
             return;
           }
@@ -412,8 +426,9 @@ export function useWatchParty({
           const base = roomStateRef.current || seedState;
           const nextHostId = typeof data.hostId === 'string' ? data.hostId : base.hostId;
 
-          // Ignore our own playback writes echoed back from Firestore
-          if (nextPlayback.updatedById && nextPlayback.updatedById === participantId) {
+          // Ignore our own writes echoed back from Firestore
+          if (nextPlayback.updatedBy && nextPlayback.updatedBy === participantId) {
+            seenUpdateIdsRef.current.add(nextPlayback.updateId);
             if (nextPlayback.seq >= lastAppliedSeqRef.current) {
               lastAppliedSeqRef.current = nextPlayback.seq;
               lastAppliedUpdatedAtRef.current = nextPlayback.updatedAt;
@@ -426,26 +441,26 @@ export function useWatchParty({
             return;
           }
 
-          // Ordering: discard duplicate or stale updates
-          const isDuplicateId =
-            Boolean(nextPlayback.actionId) &&
-            nextPlayback.actionId === lastActionIdRef.current;
+          // Ignore duplicate updateId or older updates
+          const alreadyApplied =
+            Boolean(nextPlayback.updateId) &&
+            seenUpdateIdsRef.current.has(nextPlayback.updateId);
           const isOlderSeq = nextPlayback.seq < lastAppliedSeqRef.current;
           const isSameSeqOlderTime =
             nextPlayback.seq === lastAppliedSeqRef.current &&
             nextPlayback.action !== 'init' &&
             nextPlayback.updatedAt <= lastAppliedUpdatedAtRef.current;
 
-          if (isDuplicateId || isOlderSeq || isSameSeqOlderTime) {
+          if (alreadyApplied || isOlderSeq || isSameSeqOlderTime) {
             return;
           }
 
-          lastActionIdRef.current = nextPlayback.actionId;
+          seenUpdateIdsRef.current.add(nextPlayback.updateId);
           lastAppliedSeqRef.current = nextPlayback.seq;
           lastAppliedUpdatedAtRef.current = nextPlayback.updatedAt;
 
-          // Trigger remote partner toast when action comes from another participant
-          if (nextPlayback.updatedById && nextPlayback.updatedById !== participantId) {
+          // Show partner action toast
+          if (nextPlayback.updatedBy && nextPlayback.updatedBy !== participantId) {
             const partnerCount = base.participants.filter((p) => p.id !== participantId).length;
             const actorLabel = partnerCount > 1 ? nextPlayback.updatedByName : 'Partner';
             if (nextPlayback.action === 'play') {
@@ -456,10 +471,6 @@ export function useWatchParty({
               showToast(`${actorLabel} jumped to ${formatShortTime(nextPlayback.currentTime)}`);
             } else if (nextPlayback.action === 'rate') {
               showToast(`${actorLabel} set speed to ${nextPlayback.playbackRate}x`);
-            } else if (nextPlayback.action === 'buffer-pause') {
-              showToast(`${actorLabel} is buffering...`);
-            } else if (nextPlayback.action === 'buffer-resume') {
-              showToast(`${actorLabel} caught up — resumed`);
             }
           }
 
@@ -494,7 +505,7 @@ export function useWatchParty({
               joinedAt: typeof raw.joinedAt === 'number' ? raw.joinedAt : Date.now(),
               lastSeen:
                 parsedLastSeen ??
-                (d.id === participantId ? Date.now() + serverClockOffsetMsRef.current : undefined),
+                (d.id === participantId ? Date.now() + serverClockOffsetRef.current : undefined),
               fileInfo: parseFileInfo(raw.fileInfo),
             };
           });
@@ -563,7 +574,7 @@ export function useWatchParty({
       window.removeEventListener('pagehide', handlePageHideOrUnload);
       cleanupAll();
     };
-  }, [roomId, displayName, participantId, showToast]);
+  }, [roomId, participantId, showToast]);
 
   const reportLocalFile = useCallback(
     async (fileInfo: ParticipantFileInfo | null) => {
@@ -580,25 +591,6 @@ export function useWatchParty({
     [roomId, participantId]
   );
 
-  const setBufferingState = useCallback(
-    async (buffering: boolean) => {
-      const current = localFileInfoRef.current;
-      if (!current) return;
-      if (current.buffering === buffering) return;
-      const updated: ParticipantFileInfo = { ...current, buffering };
-      localFileInfoRef.current = updated;
-      try {
-        await updateDoc(doc(db, 'rooms', roomId, 'participants', participantId), {
-          fileInfo: updated,
-          lastSeen: serverTimestamp(),
-        });
-      } catch {
-        // best-effort buffering update
-      }
-    },
-    [roomId, participantId]
-  );
-
   const emitPlaybackAction = useCallback(
     async (
       action: PlaybackAction,
@@ -606,19 +598,18 @@ export function useWatchParty({
         isPlaying: boolean;
         currentTime: number;
         playbackRate: number;
-        pausedForBuffer?: boolean;
       }
     ) => {
-      const actionId = `${participantId.slice(0, 6)}_${Date.now()}_${Math.random()
+      const updateId = `${participantId.slice(0, 6)}_${Date.now()}_${Math.random()
         .toString(36)
         .slice(2, 6)}`;
       const nextSeq =
         Math.max(lastAppliedSeqRef.current, roomStateRef.current?.playback.seq ?? 0) + 1;
-      const estimatedServerNow = Date.now() + serverClockOffsetMsRef.current;
-      const cleanName = displayName.trim().slice(0, 32) || 'Partner';
+      const estimatedServerNow = Date.now() + serverClockOffsetRef.current;
+      const cleanName = displayNameRef.current.trim().slice(0, 32) || 'Partner';
       const clampedTime = Math.max(0, payload.currentTime);
 
-      lastActionIdRef.current = actionId;
+      seenUpdateIdsRef.current.add(updateId);
       lastAppliedSeqRef.current = nextSeq;
       lastAppliedUpdatedAtRef.current = estimatedServerNow;
 
@@ -627,16 +618,15 @@ export function useWatchParty({
         const nextLocalState: RoomState = {
           ...roomStateRef.current,
           playback: {
-            isPlaying: payload.isPlaying,
-            currentTime: clampedTime,
-            playbackRate: payload.playbackRate,
-            updatedAt: estimatedServerNow,
-            updatedById: participantId,
-            updatedByName: cleanName,
             action,
-            actionId,
+            currentTime: clampedTime,
+            isPlaying: payload.isPlaying,
+            playbackRate: payload.playbackRate,
+            updatedBy: participantId,
+            updatedByName: cleanName,
+            updateId,
+            updatedAt: estimatedServerNow,
             seq: nextSeq,
-            pausedForBuffer: Boolean(payload.pausedForBuffer),
           },
         };
         roomStateRef.current = nextLocalState;
@@ -646,23 +636,22 @@ export function useWatchParty({
       try {
         await updateDoc(doc(db, 'rooms', roomId), {
           playback: {
-            isPlaying: payload.isPlaying,
-            currentTime: clampedTime,
-            playbackRate: payload.playbackRate,
-            updatedAt: serverTimestamp(),
-            updatedById: participantId,
-            updatedByName: cleanName,
             action,
-            actionId,
+            currentTime: clampedTime,
+            isPlaying: payload.isPlaying,
+            playbackRate: payload.playbackRate,
+            updatedBy: participantId,
+            updatedByName: cleanName,
+            updateId,
+            updatedAt: serverTimestamp(),
             seq: nextSeq,
-            pausedForBuffer: Boolean(payload.pausedForBuffer),
           },
         });
       } catch (err) {
         setNotice(formatFirebaseError(err, 'Unable to sync playback right now.'));
       }
     },
-    [roomId, participantId, displayName]
+    [roomId, participantId]
   );
 
   const sendChatMessage = useCallback(
@@ -672,7 +661,7 @@ export function useWatchParty({
       try {
         await addDoc(collection(db, 'rooms', roomId, 'messages'), {
           senderId: participantId,
-          senderName: displayName.trim().slice(0, 32) || 'Guest',
+          senderName: displayNameRef.current.trim().slice(0, 32) || 'Guest',
           text: trimmed,
           timestamp: Date.now(),
           createdAt: serverTimestamp(),
@@ -681,7 +670,7 @@ export function useWatchParty({
         setNotice(formatFirebaseError(err, 'Failed to send chat message.'));
       }
     },
-    [displayName, participantId, roomId]
+    [participantId, roomId]
   );
 
   const leaveRoom = useCallback(async () => {
@@ -734,8 +723,6 @@ export function useWatchParty({
     partnerOnline,
     bothReady,
     fileMismatchWarning,
-    serverClockOffsetMs,
-    clockOffsetReliable,
     unreadCount,
     isOnline,
     connectionStatus,
@@ -744,7 +731,6 @@ export function useWatchParty({
     partnerToast,
     clearPartnerToast: () => setPartnerToast(null),
     reportLocalFile,
-    setBufferingState,
     emitPlaybackAction,
     sendChatMessage,
     leaveRoom,
