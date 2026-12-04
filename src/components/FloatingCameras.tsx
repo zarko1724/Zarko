@@ -91,15 +91,24 @@ const CameraTile: React.FC<CameraTileProps> = ({
     const handleRemoveTrack = () => {
       setTrackTick((t) => t + 1);
     };
+    const handleElementReady = () => {
+      if (el.paused) {
+        tryPlay();
+      }
+    };
     stream.addEventListener('addtrack', handleAddTrack);
     stream.addEventListener('removetrack', handleRemoveTrack);
+    el.addEventListener('loadedmetadata', handleElementReady);
+    el.addEventListener('canplay', handleElementReady);
     return () => {
       cancelled = true;
       stream.removeEventListener('addtrack', handleAddTrack);
       stream.removeEventListener('removetrack', handleRemoveTrack);
+      el.removeEventListener('loadedmetadata', handleElementReady);
+      el.removeEventListener('canplay', handleElementReady);
       cleanups.forEach((fn) => fn());
     };
-  }, [stream, streamRevision, isMe, participant.name, onAudioAutoplayBlocked]);
+  }, [stream, streamRevision, isMe, participant.name, participant.camOn, onAudioAutoplayBlocked]);
 
   // Log error if remote participant has micOn but no remote audio track arrived
   useEffect(() => {

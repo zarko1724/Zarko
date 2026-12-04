@@ -407,8 +407,15 @@ export const VideoStage: React.FC<VideoStageProps> = ({
       bindTrackEvents(ev.track);
       tryPlay();
     };
+    const handleElementReady = () => {
+      if (el.paused) {
+        tryPlay();
+      }
+    };
     streamToPlay.addEventListener('addtrack', handleAddTrack);
     streamToPlay.addEventListener('removetrack', handleTrackChange);
+    el.addEventListener('loadedmetadata', handleElementReady);
+    el.addEventListener('canplay', handleElementReady);
 
     let audioCheckTimer: ReturnType<typeof setTimeout> | undefined;
     if (!isLocalPresenter) {
@@ -425,6 +432,8 @@ export const VideoStage: React.FC<VideoStageProps> = ({
       cancelled = true;
       streamToPlay.removeEventListener('addtrack', handleAddTrack);
       streamToPlay.removeEventListener('removetrack', handleTrackChange);
+      el.removeEventListener('loadedmetadata', handleElementReady);
+      el.removeEventListener('canplay', handleElementReady);
       trackCleanup.forEach((fn) => fn());
       if (audioCheckTimer) clearTimeout(audioCheckTimer);
     };
