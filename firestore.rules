@@ -111,8 +111,8 @@ service cloud.firestore {
           && participantId == request.auth.uid
           && (roomIsOpen(roomId) || request.resource.data.isOnline == false)
           && request.resource.data.clientId == resource.data.clientId
-          && request.resource.data.userId == resource.data.userId
-          && request.resource.data.joinedAt == resource.data.joinedAt
+          && (!('userId' in resource.data) || request.resource.data.userId == resource.data.userId)
+          && (!('joinedAt' in resource.data) || request.resource.data.joinedAt == resource.data.joinedAt)
           && request.resource.data.name is string
           && request.resource.data.name.size() > 0
           && request.resource.data.name.size() <= 32

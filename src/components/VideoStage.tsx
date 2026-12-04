@@ -395,11 +395,14 @@ export const VideoStage: React.FC<VideoStageProps> = ({
       const delayMs = Date.now() - playback.updatedAt;
       const compensationSec = delayMs > 0 && delayMs < 2000 ? delayMs / 1000 : 0;
       const targetTime = clampVideoTime(playback.currentTime + compensationSec, video);
+      const drift = Math.abs((video.currentTime || 0) - targetTime);
 
       video.playbackRate = playback.playbackRate;
       setLocalRate(playback.playbackRate);
-      video.currentTime = targetTime;
-      setCurrentTime(targetTime);
+      if (drift > 0.5) {
+        video.currentTime = targetTime;
+        setCurrentTime(targetTime);
+      }
 
       if (bothReadyRef.current) {
         video
@@ -415,29 +418,38 @@ export const VideoStage: React.FC<VideoStageProps> = ({
       }
     } else if (playback.action === 'pause') {
       const targetTime = clampVideoTime(playback.currentTime, video);
+      const drift = Math.abs((video.currentTime || 0) - targetTime);
       video.pause();
       setLocalIsPlaying(false);
       setAutoplayBlocked(false);
       video.playbackRate = playback.playbackRate;
       setLocalRate(playback.playbackRate);
-      video.currentTime = targetTime;
-      setCurrentTime(targetTime);
+      if (drift > 0.5) {
+        video.currentTime = targetTime;
+        setCurrentTime(targetTime);
+      }
     } else if (playback.action === 'seek') {
-      // Set currentTime and keep current play or pause state
+      // Set currentTime only if noticeably different and preserve current play/pause state
       const targetTime = clampVideoTime(playback.currentTime, video);
+      const drift = Math.abs((video.currentTime || 0) - targetTime);
       video.playbackRate = playback.playbackRate;
       setLocalRate(playback.playbackRate);
-      video.currentTime = targetTime;
-      setCurrentTime(targetTime);
+      if (drift > 0.3) {
+        video.currentTime = targetTime;
+        setCurrentTime(targetTime);
+      }
     } else if (playback.action === 'rate') {
       video.playbackRate = playback.playbackRate;
       setLocalRate(playback.playbackRate);
     } else if (playback.action === 'init') {
       const targetTime = clampVideoTime(playback.currentTime, video);
+      const drift = Math.abs((video.currentTime || 0) - targetTime);
       video.playbackRate = playback.playbackRate;
       setLocalRate(playback.playbackRate);
-      video.currentTime = targetTime;
-      setCurrentTime(targetTime);
+      if (drift > 0.5) {
+        video.currentTime = targetTime;
+        setCurrentTime(targetTime);
+      }
       if (playback.isPlaying && bothReadyRef.current) {
         video
           .play()

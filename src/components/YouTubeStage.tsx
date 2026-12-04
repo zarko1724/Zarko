@@ -765,6 +765,15 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
     scheduleApplyingRemoteReset();
 
     try {
+      const getSafePlayerTime = () => {
+        try {
+          const t = player.getCurrentTime();
+          return Number.isFinite(t) ? t : 0;
+        } catch {
+          return 0;
+        }
+      };
+
       if (ytPlayback.action === 'play') {
         setShowAdFinishedBanner(false);
         const delayMs = Date.now() - ytPlayback.updatedAt;
@@ -773,9 +782,11 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
 
         player.setPlaybackRate(ytPlayback.playbackRate);
         setLocalRate(ytPlayback.playbackRate);
-        player.seekTo(target, true);
-        setCurrentTime(target);
-        lastMainTimeRef.current = target;
+        if (Math.abs(getSafePlayerTime() - target) > 0.8) {
+          player.seekTo(target, true);
+          setCurrentTime(target);
+          lastMainTimeRef.current = target;
+        }
 
         if (!partnerAdPlayingRef.current) {
           player.playVideo();
@@ -787,24 +798,30 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
         setAutoplayBlocked(false);
         player.setPlaybackRate(ytPlayback.playbackRate);
         setLocalRate(ytPlayback.playbackRate);
-        player.seekTo(ytPlayback.currentTime, true);
-        setCurrentTime(ytPlayback.currentTime);
-        lastMainTimeRef.current = ytPlayback.currentTime;
+        if (Math.abs(getSafePlayerTime() - ytPlayback.currentTime) > 0.8) {
+          player.seekTo(ytPlayback.currentTime, true);
+          setCurrentTime(ytPlayback.currentTime);
+          lastMainTimeRef.current = ytPlayback.currentTime;
+        }
       } else if (ytPlayback.action === 'seek') {
-        // Set time and preserve current play or pause state
+        // Seek only if drifted beyond threshold and preserve current play or pause state
         player.setPlaybackRate(ytPlayback.playbackRate);
         setLocalRate(ytPlayback.playbackRate);
-        player.seekTo(ytPlayback.currentTime, true);
-        setCurrentTime(ytPlayback.currentTime);
-        lastMainTimeRef.current = ytPlayback.currentTime;
+        if (Math.abs(getSafePlayerTime() - ytPlayback.currentTime) > 0.4) {
+          player.seekTo(ytPlayback.currentTime, true);
+          setCurrentTime(ytPlayback.currentTime);
+          lastMainTimeRef.current = ytPlayback.currentTime;
+        }
       } else if (ytPlayback.action === 'rate') {
         player.setPlaybackRate(ytPlayback.playbackRate);
         setLocalRate(ytPlayback.playbackRate);
       } else if (ytPlayback.action === 'init') {
         player.setPlaybackRate(ytPlayback.playbackRate);
         setLocalRate(ytPlayback.playbackRate);
-        player.seekTo(ytPlayback.currentTime, true);
-        setCurrentTime(ytPlayback.currentTime);
+        if (Math.abs(getSafePlayerTime() - ytPlayback.currentTime) > 0.8) {
+          player.seekTo(ytPlayback.currentTime, true);
+          setCurrentTime(ytPlayback.currentTime);
+        }
         if (ytPlayback.isPlaying && !partnerAdPlayingRef.current) {
           player.playVideo();
           scheduleAutoplayVerification();

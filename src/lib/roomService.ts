@@ -241,18 +241,12 @@ export async function checkRoomExists(
 
   let isFull = false;
   if (active) {
-    try {
-      const participantsSnap = await getDocs(collection(db, 'rooms', trimmed, 'participants'));
-      const activeCount = countActiveParticipants(participantsSnap.docs, excludeClientId);
-      isFull = activeCount >= maxParticipants;
-    } catch {
-      const activeCount =
-        typeof data.activeParticipantCount === 'number' &&
-        Number.isFinite(data.activeParticipantCount)
-          ? data.activeParticipantCount
-          : 0;
-      isFull = activeCount >= maxParticipants;
-    }
+    const activeCount =
+      typeof data.activeParticipantCount === 'number' &&
+      Number.isFinite(data.activeParticipantCount)
+        ? data.activeParticipantCount
+        : 0;
+    isFull = activeCount >= maxParticipants;
   }
 
   return {
