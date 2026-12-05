@@ -175,6 +175,21 @@ export const RoomPage: React.FC<RoomPageProps> = ({
     );
   }
 
+  if (!roomState) {
+    return (
+      <div className="h-dvh w-full matte-canvas text-[#0D0D0D] flex flex-col items-center justify-center p-6">
+        <div className="rounded-3xl glossy-surface border border-[#0D0D0D]/40 px-8 py-6 text-center text-[#CBCFCD]">
+          <p className="font-display text-sm font-bold uppercase tracking-wider">
+            JOINING ROOM
+          </p>
+          <p className="mt-2 text-xs font-light text-[#CBCFCD]/75">
+            Connecting to Zarko Studio...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       className={

@@ -4,12 +4,12 @@ import {
   collection,
   doc,
   getDoc,
-  getDocs,
   increment,
   limitToLast,
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -36,7 +36,7 @@ import {
   formatFirebaseError,
   getCachedIdToken,
 } from '../lib/firebase';
-import { countActiveParticipants, MAX_ROOM_PARTICIPANTS } from '../lib/roomService';
+import { MAX_ROOM_PARTICIPANTS } from '../lib/roomService';
 
 interface UseWatchPartyOptions {
   roomId: string;
@@ -71,7 +71,8 @@ function sendKeepaliveLeaveCommit(roomId: string, participantId: string): void {
   const projectId = firebaseConfig.projectId;
   const apiKey = encodeURIComponent(firebaseConfig.apiKey);
   const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/(default)/documents:commit?key=${apiKey}`;
-  const docName = `projects/${projectId}/databases/(default)/documents/rooms/${roomId}/participants/${participantId}`;
+  const participantDocName = `projects/${projectId}/databases/(default)/documents/rooms/${roomId}/participants/${participantId}`;
+  const roomDocName = `projects/${projectId}/databases/(default)/documents/rooms/${roomId}`;
   const idToken = getCachedIdToken();
 
   try {
@@ -90,7 +91,7 @@ function sendKeepaliveLeaveCommit(roomId: string, participantId: string): void {
         writes: [
           {
             update: {
-              name: docName,
+              name: participantDocName,
               fields: {
                 isOnline: { booleanValue: false },
               },
@@ -103,6 +104,26 @@ function sendKeepaliveLeaveCommit(roomId: string, participantId: string): void {
               { fieldPath: 'lastSeenAt', setToServerValue: 'REQUEST_TIME' },
               { fieldPath: 'lastSeen', setToServerValue: 'REQUEST_TIME' },
             ],
+            currentDocument: { exists: true },
+          },
+        ],
+      }),
+    }).catch(() => {});
+
+    fetch(url, {
+      method: 'POST',
+      keepalive: true,
+      headers,
+      body: JSON.stringify({
+        writes: [
+          {
+            transform: {
+              document: roomDocName,
+              fieldTransforms: [
+                { fieldPath: 'activeParticipantCount', increment: { integerValue: '-1' } },
+                { fieldPath: 'lastActivityAt', setToServerValue: 'REQUEST_TIME' },
+              ],
+            },
             currentDocument: { exists: true },
           },
         ],
@@ -267,6 +288,7 @@ export function useWatchParty({
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const cleanedUpRef = useRef(false);
   const leftExplicitlyRef = useRef(false);
+  const leftMarkedRef = useRef(false);
   const roomClosedRef = useRef(false);
   const joinedSuccessfullyRef = useRef(false);
   const localFileInfoRef = useRef<ParticipantFileInfo | null>(null);
@@ -340,6 +362,7 @@ export function useWatchParty({
     let cancelled = false;
     cleanedUpRef.current = false;
     leftExplicitlyRef.current = false;
+    leftMarkedRef.current = false;
     roomClosedRef.current = false;
     setRoomClosed(false);
     joinedSuccessfullyRef.current = false;
@@ -362,7 +385,15 @@ export function useWatchParty({
     const roomDocRef = doc(db, 'rooms', roomId);
 
     const markParticipantLeftBestEffort = (useKeepaliveFetch = false) => {
-      if (!joinedSuccessfullyRef.current || roomClosedRef.current) return;
+      if (
+        !joinedSuccessfullyRef.current ||
+        roomClosedRef.current ||
+        leftExplicitlyRef.current ||
+        leftMarkedRef.current
+      ) {
+        return;
+      }
+      leftMarkedRef.current = true;
       const pRef = doc(db, 'rooms', roomId, 'participants', activeUid);
       updateDoc(pRef, {
         isOnline: false,
@@ -371,6 +402,19 @@ export function useWatchParty({
         lastSeen: serverTimestamp(),
       }).catch((err) => {
         console.error('[Zarko Studio Participant Update Error] Failed to mark left:', err);
+      });
+      runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomDocRef);
+        if (!snap.exists()) return;
+        const cur = snap.data().activeParticipantCount;
+        const next =
+          typeof cur === 'number' && Number.isFinite(cur) ? Math.max(0, cur - 1) : 0;
+        tx.update(roomDocRef, {
+          activeParticipantCount: next,
+          lastActivityAt: serverTimestamp(),
+        });
+      }).catch((err) => {
+        console.error('[Zarko Studio Room Leave Error] Failed to decrement activeParticipantCount:', err);
       });
       if (useKeepaliveFetch) {
         sendKeepaliveLeaveCommit(roomId, activeUid);
@@ -415,9 +459,7 @@ export function useWatchParty({
         console.error(
           '[Zarko Studio Auth Error] Firebase Anonymous authentication failed. Enable Anonymous sign-in in Firebase Console.'
         );
-        setJoinError(
-          'Authentication required. Please enable Anonymous sign-in in Firebase Console and try again.'
-        );
+        setJoinError('Could not join room. Please enable Anonymous auth and try again.');
         return;
       }
 
@@ -433,7 +475,7 @@ export function useWatchParty({
       } catch (err) {
         console.error('[Zarko Studio Room Error] Failed to load room:', err);
         if (!cancelled) {
-          setJoinError(formatFirebaseError(err, 'Unable to connect to the room.'));
+          setJoinError(`Could not join room: ${formatFirebaseError(err, 'Unable to connect.')}`);
         }
         return;
       }
@@ -470,12 +512,13 @@ export function useWatchParty({
         console.error('[Zarko Studio Participant Error] Failed self check:', { code, err });
       }
 
+      const wasAlreadyOnline = existingSelfDoc && existingSelfData?.isOnline !== false;
       const knownActiveCount =
         typeof initialRoomData.activeParticipantCount === 'number' &&
         Number.isFinite(initialRoomData.activeParticipantCount)
           ? initialRoomData.activeParticipantCount
           : 0;
-      if (!existingSelfDoc && knownActiveCount >= maxParticipants) {
+      if (!wasAlreadyOnline && knownActiveCount >= maxParticipants) {
         setJoinError('Room is full');
         return;
       }
@@ -485,8 +528,6 @@ export function useWatchParty({
         Number.isFinite(initialRoomData.participantCount)
           ? initialRoomData.participantCount
           : 0;
-      lastRoomTotalCountRef.current = knownTotalCount;
-      lastRoomActiveCountRef.current = knownActiveCount;
 
       const amHost = initialRoomData.hostId === activeUid;
       const role: ParticipantRole = amHost ? 'host' : 'guest';
@@ -514,12 +555,10 @@ export function useWatchParty({
         ytPlayback: initialYtPlayback,
         messages: [],
       };
-      roomStateRef.current = seedState;
-      setRoomState(seedState);
 
       const cleanName = displayNameRef.current.trim().slice(0, 32) || 'Guest';
 
-      const writeSelfParticipant = async (isRejoin: boolean) => {
+      const writeSelfParticipant = async (isRejoin: boolean, incrementJoinCount = true) => {
         if (isRejoin) {
           const preservedClientId =
             typeof existingSelfData?.clientId === 'string' && existingSelfData.clientId
@@ -529,7 +568,7 @@ export function useWatchParty({
             typeof existingSelfData?.userId === 'string' && existingSelfData.userId
               ? existingSelfData.userId
               : activeUid;
-          // Preserve original joinedAt, update lastJoinedAt, reset leftAt, increment joinCount
+          // Preserve original joinedAt, update lastJoinedAt, reset leftAt, mark online
           await setDoc(
             participantDocRef,
             {
@@ -544,7 +583,7 @@ export function useWatchParty({
               lastSeen: serverTimestamp(),
               leftAt: null,
               isOnline: true,
-              joinCount: increment(1),
+              ...(incrementJoinCount ? { joinCount: increment(1) } : {}),
               fileInfo: localFileInfoRef.current,
               adPlaying: false,
             },
@@ -573,7 +612,7 @@ export function useWatchParty({
 
       // Step 1: Write rooms/{roomId}/participants/{uid} via setDoc and AWAIT completion
       try {
-        await writeSelfParticipant(existingSelfDoc);
+        await writeSelfParticipant(existingSelfDoc, !wasAlreadyOnline);
         joinedSuccessfullyRef.current = true;
       } catch (err) {
         const code = (err as { code?: string } | null)?.code;
@@ -584,7 +623,7 @@ export function useWatchParty({
           err,
         });
         if (!cancelled) {
-          setJoinError(formatFirebaseError(err, 'Unable to join this room.'));
+          setJoinError(`Could not join room: ${formatFirebaseError(err, 'Please try again.')}`);
         }
         return;
       }
@@ -594,55 +633,101 @@ export function useWatchParty({
         return;
       }
 
-      // Step 2: AFTER participant write succeeds, compute true counts and AWAIT room update BEFORE starting onSnapshot listeners
-      let resolvedTotalCount = existingSelfDoc
-        ? Math.max(knownTotalCount, 1)
-        : knownTotalCount + 1;
-      let resolvedActiveCount = Math.max(1, Math.min(maxParticipants, knownActiveCount + 1));
+      // Step 2: AFTER participant write succeeds, increment activeParticipantCount (only if not already online)
+      // and update lastActivityAt inside a transaction before starting onSnapshot listeners
+      let resolvedActiveCount = Math.max(1, knownActiveCount);
+      const shouldIncrementActive = !existingSelfDoc || !wasAlreadyOnline;
 
       try {
-        const pSnap = await getDocs(collection(db, 'rooms', roomId, 'participants'));
-        if (cancelled) {
-          markParticipantLeftBestEffort(true);
-          return;
-        }
-        resolvedTotalCount = Math.max(1, pSnap.size);
-        resolvedActiveCount = Math.max(1, countActiveParticipants(pSnap.docs));
+        resolvedActiveCount = await runTransaction(db, async (tx) => {
+          const freshRoom = await tx.get(roomDocRef);
+          if (!freshRoom.exists()) {
+            throw new Error('Room not found.');
+          }
+          const d = freshRoom.data();
+          if (d.isActive === false) {
+            throw new Error('This room has been closed');
+          }
+          const currentActive =
+            typeof d.activeParticipantCount === 'number' &&
+            Number.isFinite(d.activeParticipantCount)
+              ? Math.max(0, d.activeParticipantCount)
+              : 0;
+          const roomMax =
+            typeof d.maxParticipants === 'number' && d.maxParticipants > 0
+              ? d.maxParticipants
+              : maxParticipants;
+
+          if (shouldIncrementActive && currentActive >= roomMax) {
+            throw new Error('Room is full');
+          }
+
+          const nextActive = shouldIncrementActive
+            ? currentActive + 1
+            : Math.max(1, currentActive);
+
+          tx.update(roomDocRef, {
+            activeParticipantCount: nextActive,
+            lastActivityAt: serverTimestamp(),
+          });
+          return nextActive;
+        });
       } catch (err) {
         const code = (err as { code?: string } | null)?.code;
-        console.error('[Zarko Studio Participants Read Error] Could not recount participants:', {
-          code,
-          roomId,
-          err,
-        });
-      }
-
-      lastRoomTotalCountRef.current = resolvedTotalCount;
-      lastRoomActiveCountRef.current = resolvedActiveCount;
-
-      try {
-        await updateDoc(roomDocRef, {
-          participantCount: resolvedTotalCount,
-          activeParticipantCount: resolvedActiveCount,
-          lastActivityAt: serverTimestamp(),
-        });
-      } catch (err) {
-        const code = (err as { code?: string } | null)?.code;
-        console.error('[Zarko Studio Room Update Error] Failed to update room counts on join:', {
+        console.error('[Zarko Studio Room Update Error] Failed to update room activeParticipantCount:', {
           code,
           roomId,
           uid: activeUid,
           err,
         });
-        if (code === 'permission-denied' && !cancelled) {
-          setNotice('Firestore permission denied while updating room participant count.');
+        if (err instanceof Error && err.message === 'Room is full') {
+          // Roll back newly created participant status so they don't linger online in a full room
+          updateDoc(participantDocRef, {
+            isOnline: false,
+            leftAt: serverTimestamp(),
+          }).catch(() => {});
+          joinedSuccessfullyRef.current = false;
+          if (!cancelled) {
+            setJoinError('Room is full');
+          }
+          return;
         }
+        if (err instanceof Error && err.message === 'This room has been closed') {
+          roomClosedRef.current = true;
+          if (!cancelled) {
+            setRoomClosed(true);
+            setJoinError('This room has been closed');
+          }
+          return;
+        }
+        if (!cancelled) {
+          setJoinError(`Could not join room: ${formatFirebaseError(err, 'Please try again.')}`);
+        }
+        return;
       }
 
       if (cancelled) {
         markParticipantLeftBestEffort(true);
         return;
       }
+
+      const nextTotalCount = existingSelfDoc
+        ? Math.max(knownTotalCount, 1)
+        : knownTotalCount + 1;
+      lastRoomTotalCountRef.current = nextTotalCount;
+      lastRoomActiveCountRef.current = resolvedActiveCount;
+
+      if (!existingSelfDoc) {
+        updateDoc(roomDocRef, {
+          participantCount: increment(1),
+        }).catch((err) => {
+          console.error('[Zarko Studio Room Count Sync Error] Failed to increment participantCount:', err);
+        });
+      }
+
+      // Now that join writes succeeded, seed room state and start real-time listeners
+      roomStateRef.current = seedState;
+      setRoomState(seedState);
 
       setConnectionStatus('connected');
 
@@ -1330,6 +1415,7 @@ export function useWatchParty({
   const leaveRoom = useCallback(async () => {
     if (leftExplicitlyRef.current || roomClosedRef.current) return;
     leftExplicitlyRef.current = true;
+    leftMarkedRef.current = true;
     const uid = effectiveIdRef.current;
     const roomDocRef = doc(db, 'rooms', roomId);
     const participantDocRef = doc(db, 'rooms', roomId, 'participants', uid);
@@ -1343,12 +1429,16 @@ export function useWatchParty({
         adPlaying: false,
       });
 
-      const participantsSnap = await getDocs(collection(db, 'rooms', roomId, 'participants'));
-      const remainingOnlineCount = countActiveParticipants(participantsSnap.docs, uid);
-
-      await updateDoc(roomDocRef, {
-        activeParticipantCount: remainingOnlineCount,
-        lastActivityAt: serverTimestamp(),
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomDocRef);
+        if (!snap.exists()) return;
+        const cur = snap.data().activeParticipantCount;
+        const nextActive =
+          typeof cur === 'number' && Number.isFinite(cur) ? Math.max(0, cur - 1) : 0;
+        tx.update(roomDocRef, {
+          activeParticipantCount: nextActive,
+          lastActivityAt: serverTimestamp(),
+        });
       });
     } catch (err) {
       console.error('[Zarko Studio Room Error] Failed during room leave cleanup:', err);

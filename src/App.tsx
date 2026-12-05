@@ -159,10 +159,23 @@ export default function App() {
     async (options: { displayName: string }) => {
       if (!routeRoomId) return;
       const user = await ensureSignedIn();
+      if (!user) {
+        throw new Error('Could not join room. Please enable Anonymous auth and try again.');
+      }
+      const check = await checkRoomExists(routeRoomId, user.uid);
+      if (!check.exists) {
+        throw new Error('Room not found');
+      }
+      if (check.closed || !check.active) {
+        throw new Error('This room has been closed');
+      }
+      if (check.isFull) {
+        throw new Error('Room is full');
+      }
       setSession({
         roomId: routeRoomId,
         displayName: options.displayName,
-        participantId: user?.uid || generateParticipantId(),
+        participantId: user.uid,
         isCreator: false,
       });
     },

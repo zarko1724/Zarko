@@ -263,7 +263,20 @@ export async function checkRoomExists(
       Number.isFinite(data.activeParticipantCount)
         ? data.activeParticipantCount
         : 0;
-    isFull = activeCount >= maxParticipants;
+    if (activeCount >= maxParticipants) {
+      isFull = true;
+      const uidToCheck = excludeClientId || authUser.uid;
+      if (uidToCheck) {
+        try {
+          const selfSnap = await getDoc(doc(db, 'rooms', trimmed, 'participants', uidToCheck));
+          if (selfSnap.exists() && selfSnap.data()?.isOnline !== false) {
+            isFull = false;
+          }
+        } catch {
+          // If unreadable, keep capacity check result
+        }
+      }
+    }
   }
 
   return {
