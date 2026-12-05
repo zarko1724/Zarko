@@ -6,10 +6,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { HomePage } from './components/HomePage';
 import { JoinGate } from './components/JoinGate';
-import { OfflineScreen } from './components/OfflineScreen';
 import { RoomPage } from './components/RoomPage';
-import { useOnlineStatus } from './hooks/useOnlineStatus';
-import { ensureSignedIn, formatFirebaseError } from './lib/firebase';
+import { formatFirebaseError } from './lib/firebase';
 import {
   checkRoomExists,
   createFirestoreRoom,
@@ -38,7 +36,6 @@ function parseRoomIdFromUrl(urlInput: string): string | null {
 }
 
 export default function App() {
-  const isOnline = useOnlineStatus();
   const [routeRoomId, setRouteRoomId] = useState<string | null>(() =>
     parseRoomIdFromUrl(`${window.location.pathname}${window.location.search}`)
   );
@@ -79,17 +76,11 @@ export default function App() {
     setCheckingRoom(true);
     setRoomCheckError(null);
 
-    ensureSignedIn()
-      .then((user) => {
-        const persistentClientId = user?.uid || generateParticipantId();
-        return checkRoomExists(routeRoomId, persistentClientId);
-      })
+    checkRoomExists(routeRoomId)
       .then((res) => {
         if (cancelled) return;
-        if (!res.exists) {
+        if (!res.exists || !res.active) {
           setRoomCheckError('Room not found');
-        } else if (res.closed || !res.active) {
-          setRoomCheckError('This room has been closed');
         } else if (res.isFull) {
           setRoomCheckError('Room is full');
         }
@@ -131,14 +122,9 @@ export default function App() {
 
   const handleJoinFromHome = useCallback(
     async (roomId: string, displayName: string) => {
-      const user = await ensureSignedIn();
-      const clientId = user?.uid || generateParticipantId();
-      const check = await checkRoomExists(roomId, clientId);
-      if (!check.exists) {
+      const check = await checkRoomExists(roomId);
+      if (!check.exists || !check.active) {
         throw new Error('Room not found');
-      }
-      if (check.closed || !check.active) {
-        throw new Error('This room has been closed');
       }
       if (check.isFull) {
         throw new Error('Room is full');
@@ -147,7 +133,7 @@ export default function App() {
       setSession({
         roomId,
         displayName,
-        participantId: clientId,
+        participantId: generateParticipantId(),
         isCreator: false,
       });
       navigateTo(`/?room=${encodeURIComponent(roomId)}`);
@@ -156,26 +142,12 @@ export default function App() {
   );
 
   const handleJoinFromGate = useCallback(
-    async (options: { displayName: string }) => {
+    (options: { displayName: string }) => {
       if (!routeRoomId) return;
-      const user = await ensureSignedIn();
-      if (!user) {
-        throw new Error('Could not join room. Please enable Anonymous auth and try again.');
-      }
-      const check = await checkRoomExists(routeRoomId, user.uid);
-      if (!check.exists) {
-        throw new Error('Room not found');
-      }
-      if (check.closed || !check.active) {
-        throw new Error('This room has been closed');
-      }
-      if (check.isFull) {
-        throw new Error('Room is full');
-      }
       setSession({
         roomId: routeRoomId,
         displayName: options.displayName,
-        participantId: user.uid,
+        participantId: generateParticipantId(),
         isCreator: false,
       });
     },
@@ -187,10 +159,6 @@ export default function App() {
     setRoomCheckError(null);
     navigateTo('/');
   }, [navigateTo]);
-
-  if (!isOnline && !session) {
-    return <OfflineScreen />;
-  }
 
   if (!routeRoomId) {
     return (
@@ -236,24 +204,16 @@ export default function App() {
               <h1 className="font-display text-xl sm:text-2xl font-extrabold uppercase tracking-tight text-[#CBCFCD]">
                 {roomCheckError === 'Room not found'
                   ? 'ROOM NOT FOUND'
-                  : roomCheckError === 'This room has been closed'
-                    ? 'ROOM CLOSED'
-                    : roomCheckError === 'Room has ended'
-                      ? 'ROOM ENDED'
-                      : roomCheckError === 'Room is full'
-                        ? 'ROOM IS FULL'
-                        : 'UNABLE TO JOIN'}
+                  : roomCheckError === 'Room is full'
+                    ? 'ROOM IS FULL'
+                    : 'UNABLE TO JOIN'}
               </h1>
               <p className="mt-3 text-sm font-light text-[#CBCFCD]/80">
                 {roomCheckError === 'Room not found'
-                  ? `Room "${routeRoomId}" does not exist.`
-                  : roomCheckError === 'This room has been closed'
-                    ? 'This room has been closed'
-                    : roomCheckError === 'Room has ended'
-                      ? `Room "${routeRoomId}" has ended.`
-                      : roomCheckError === 'Room is full'
-                        ? 'Room is full. Please ask the host or try another room.'
-                        : roomCheckError}
+                  ? `Room "${routeRoomId}" does not exist or has expired.`
+                  : roomCheckError === 'Room is full'
+                    ? 'Room is full. Please ask the host or try another room.'
+                    : roomCheckError}
               </p>
               <div className="mt-6 flex flex-col items-center">
                 <button

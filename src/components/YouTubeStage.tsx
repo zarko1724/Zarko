@@ -21,21 +21,10 @@ import type {
 import {
   extractYouTubeVideoId,
   loadYouTubeIframeApi,
-  type YTCaptionTrack,
   type YTNamespace,
   type YTPlayerInstance,
 } from '../lib/youtube';
-import {
-  getSavedCaptionPreference,
-  getSavedQualityPreference,
-  resolvePreferredQualityOption,
-  saveCaptionPreference,
-  saveQualityPreference,
-  YOUTUBE_QUALITY_META,
-  type QualityOption,
-} from '../lib/playerPreferences';
 import { ChatPanel } from './ChatPanel';
-import { PlayerExtraControls } from './PlayerExtraControls';
 
 interface YouTubeStageProps {
   participantId: string;
@@ -45,12 +34,10 @@ interface YouTubeStageProps {
   ytPlayback: YouTubePlaybackState | null;
   messages: ChatMessage[];
   unreadCount: number;
-  chatError?: string | null;
   isFullscreenChatOpen: boolean;
   onFullscreenChange: (isFs: boolean) => void;
   onToggleFullscreenChat: () => void;
-  onSendMessage: (text: string) => Promise<boolean> | void;
-  onClearChatError?: () => void;
+  onSendMessage: (text: string) => void;
   onSetAdPlaying: (adPlaying: boolean) => Promise<void>;
   onEmitYouTubeAction: (
     action: YouTubeAction,
@@ -119,51 +106,6 @@ function unlockOrientation(): void {
   }
 }
 
-function getYTCaptionTracks(player: YTPlayerInstance): YTCaptionTrack[] {
-  try {
-    const raw =
-      player.getOption?.('captions', 'tracklist') ??
-      player.getOption?.('cc', 'tracklist');
-    if (Array.isArray(raw)) {
-      return raw.filter(
-        (t): t is YTCaptionTrack =>
-          Boolean(t && typeof t === 'object' && 'languageCode' in t)
-      );
-    }
-  } catch {
-    // Ignore unsupported or uninitialized captions module
-  }
-  return [];
-}
-
-function pickPreferredYTTrack(tracks: YTCaptionTrack[]): YTCaptionTrack | null {
-  if (tracks.length === 0) return null;
-  const english = tracks.find((t) =>
-    typeof t.languageCode === 'string' && t.languageCode.toLowerCase().startsWith('en')
-  );
-  return english || tracks[0];
-}
-
-function mapYTQualityLevels(levels: string[] | undefined): QualityOption[] {
-  if (!Array.isArray(levels)) return [];
-  const seen = new Set<string>();
-  const options: QualityOption[] = [];
-
-  for (const level of levels) {
-    if (!level || level === 'auto' || level === 'default') continue;
-    const meta = YOUTUBE_QUALITY_META[level];
-    if (!meta || seen.has(meta.label)) continue;
-    seen.add(meta.label);
-    options.push({
-      id: level,
-      label: meta.label,
-      height: meta.height,
-    });
-  }
-
-  return options.sort((a, b) => b.height - a.height);
-}
-
 export const YouTubeStage: React.FC<YouTubeStageProps> = ({
   participantId,
   partnerOnline,
@@ -172,12 +114,10 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
   ytPlayback,
   messages,
   unreadCount,
-  chatError,
   isFullscreenChatOpen,
   onFullscreenChange,
   onToggleFullscreenChat,
   onSendMessage,
-  onClearChatError,
   onSetAdPlaying,
   onEmitYouTubeAction,
   onDismissToast,
@@ -217,14 +157,6 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
   const volumeRef = useRef(1);
   const mutedRef = useRef(false);
 
-  // Local captions & quality state refs
-  const isQualityMenuOpenRef = useRef(false);
-  const captionsEnabledRef = useRef<boolean>(getSavedCaptionPreference() ?? false);
-  const userToggledCaptionsRef = useRef(false);
-  const preferredCaptionTrackRef = useRef<YTCaptionTrack | null>(null);
-  const appliedCaptionDefaultForVideoRef = useRef<string>('');
-  const appliedSavedQualityForVideoRef = useRef<string>('');
-
   // Single controls auto-hide timer ref
   const controlsAutoHideTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -247,16 +179,6 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
   const [localAdPlaying, setLocalAdPlaying] = useState(false);
   const [showAdFinishedBanner, setShowAdFinishedBanner] = useState(false);
 
-  // Captions & quality state (purely local, never synced to Firestore)
-  const [captionsEnabled, setCaptionsEnabled] = useState<boolean>(
-    () => getSavedCaptionPreference() ?? false
-  );
-  const [captionsAvailable, setCaptionsAvailable] = useState(false);
-  const [qualityOptions, setQualityOptions] = useState<QualityOption[]>([]);
-  const [selectedQualityId, setSelectedQualityId] = useState<string>('auto');
-  const [activeQualityLabel, setActiveQualityLabel] = useState<string | null>(null);
-  const [isQualityMenuOpen, setIsQualityMenuOpen] = useState(false);
-
   const isFullscreen = isNativeFullscreen || isPseudoFullscreen;
 
   participantIdRef.current = participantId;
@@ -266,8 +188,6 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
   isFullscreenChatOpenRef.current = isFullscreenChatOpen;
   volumeRef.current = volume;
   mutedRef.current = muted;
-  isQualityMenuOpenRef.current = isQualityMenuOpen;
-  captionsEnabledRef.current = captionsEnabled;
 
   const clearControlsAutoHide = useCallback(() => {
     if (controlsAutoHideTimerRef.current) {
@@ -283,8 +203,7 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
       if (
         isDraggingSeekRef.current ||
         Boolean(partnerToastRef.current) ||
-        isFullscreenChatOpenRef.current ||
-        isQualityMenuOpenRef.current
+        isFullscreenChatOpenRef.current
       ) {
         scheduleControlsAutoHide();
         return;
@@ -318,7 +237,6 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
   }, [
     partnerToast,
     isFullscreenChatOpen,
-    isQualityMenuOpen,
     isFullscreen,
     fullscreenControlsVisible,
     scheduleControlsAutoHide,
@@ -409,72 +327,6 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
     }, 900);
   }, []);
 
-  const syncYTCaptionsAndQuality = useCallback((player: YTPlayerInstance) => {
-    const vid = loadedVideoIdRef.current;
-
-    // 1. Inspect & sync available captions tracks (purely local)
-    try {
-      const tracks = getYTCaptionTracks(player);
-      const hasTracks = tracks.length > 0;
-      setCaptionsAvailable(hasTracks);
-
-      if (hasTracks) {
-        const picked = pickPreferredYTTrack(tracks);
-        preferredCaptionTrackRef.current = picked;
-
-        const savedCap = getSavedCaptionPreference();
-        let shouldEnable = captionsEnabledRef.current;
-
-        if (!userToggledCaptionsRef.current && appliedCaptionDefaultForVideoRef.current !== vid) {
-          shouldEnable = savedCap !== null ? savedCap : true;
-          appliedCaptionDefaultForVideoRef.current = vid;
-          captionsEnabledRef.current = shouldEnable;
-          setCaptionsEnabled(shouldEnable);
-        }
-
-        if (shouldEnable && picked) {
-          player.setOption?.('captions', 'track', picked);
-        } else {
-          player.setOption?.('captions', 'track', {});
-          player.unloadModule?.('captions');
-        }
-      } else if (!userToggledCaptionsRef.current && appliedCaptionDefaultForVideoRef.current !== vid) {
-        const savedCap = getSavedCaptionPreference();
-        const fallback = savedCap !== null ? savedCap : false;
-        captionsEnabledRef.current = fallback;
-        setCaptionsEnabled(fallback);
-      }
-    } catch {
-      // Ignore caption inspection errors
-    }
-
-    // 2. Inspect & sync actual available quality renditions (purely local)
-    try {
-      const rawLevels = player.getAvailableQualityLevels?.();
-      const mapped = mapYTQualityLevels(rawLevels);
-      if (mapped.length > 0) {
-        setQualityOptions(mapped);
-
-        const savedQual = getSavedQualityPreference();
-        if (savedQual && appliedSavedQualityForVideoRef.current !== vid) {
-          appliedSavedQualityForVideoRef.current = vid;
-          const match = resolvePreferredQualityOption(mapped, savedQual);
-          if (match) {
-            setSelectedQualityId(match.id);
-            player.setPlaybackQuality?.(match.id);
-          }
-        }
-      }
-
-      const currentQual = player.getPlaybackQuality?.();
-      if (currentQual && YOUTUBE_QUALITY_META[currentQual]) {
-        setActiveQualityLabel(YOUTUBE_QUALITY_META[currentQual].label);
-      }
-    } catch {
-      // Ignore quality inspection errors
-    }
-  }, []);
-
   // Initialize official YouTube IFrame Player once an activeVideoId exists
   useEffect(() => {
     if (!activeVideoId) return;
@@ -502,8 +354,6 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
             ? Math.max(0, Math.floor(initialPb.currentTime))
             : 0;
 
-        const savedCaptionPref = getSavedCaptionPreference();
-
         const player = new YT.Player(hostEl, {
           width: '100%',
           height: '100%',
@@ -516,7 +366,6 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
             disablekb: 1,
             fs: 0,
             iv_load_policy: 3,
-            cc_load_policy: savedCaptionPref === false ? 0 : 1,
             origin: typeof window !== 'undefined' ? window.location.origin : '',
           },
           events: {
@@ -534,7 +383,6 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
               setPlayerError(null);
 
               try {
-                event.target.loadModule?.('captions');
                 event.target.setVolume(Math.round(volumeRef.current * 100));
                 if (mutedRef.current) {
                   event.target.mute();
@@ -551,8 +399,6 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
               } catch {
                 // ignore
               }
-
-              syncYTCaptionsAndQuality(event.target);
 
               const latestPb = ytPlaybackRef.current;
               if (latestPb && latestPb.videoId === loadedVideoIdRef.current) {
@@ -588,16 +434,6 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
                 }
               }
             },
-            onApiChange: (event) => {
-              syncYTCaptionsAndQuality(event.target);
-            },
-            onPlaybackQualityChange: (event) => {
-              const meta = YOUTUBE_QUALITY_META[event.data];
-              if (meta) {
-                setActiveQualityLabel(meta.label);
-              }
-              syncYTCaptionsAndQuality(event.target);
-            },
             onStateChange: (event) => {
               // NEVER write to Firestore from player state events
               const api = ytApiRef.current;
@@ -613,12 +449,6 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
                 } catch {
                   // ignore
                 }
-                syncYTCaptionsAndQuality(event.target);
-              } else if (
-                event.data === api.PlayerState.CUED ||
-                event.data === api.PlayerState.BUFFERING
-              ) {
-                syncYTCaptionsAndQuality(event.target);
               } else if (
                 event.data === api.PlayerState.PAUSED ||
                 event.data === api.PlayerState.ENDED
@@ -661,7 +491,7 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [activeVideoId, scheduleApplyingRemoteReset, scheduleAutoplayVerification, syncYTCaptionsAndQuality]);
+  }, [activeVideoId, scheduleApplyingRemoteReset, scheduleAutoplayVerification]);
 
   // Apply ONLY genuine remote YouTube playback events (strict event-based sync, zero auto-drift)
   useEffect(() => {
@@ -706,15 +536,6 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
       lastVideoLoadAtRef.current = Date.now();
       stuckPlayingCountRef.current = 0;
       prevPollTimeRef.current = -1;
-      preferredCaptionTrackRef.current = null;
-      appliedCaptionDefaultForVideoRef.current = '';
-      appliedSavedQualityForVideoRef.current = '';
-      userToggledCaptionsRef.current = false;
-      setCaptionsAvailable(false);
-      setQualityOptions([]);
-      setSelectedQualityId('auto');
-      setActiveQualityLabel(null);
-      setIsQualityMenuOpen(false);
       setPlayerError(null);
       setVideoTitle('');
       setShowAdFinishedBanner(false);
@@ -1026,15 +847,6 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
     lastVideoLoadAtRef.current = Date.now();
     stuckPlayingCountRef.current = 0;
     prevPollTimeRef.current = -1;
-    preferredCaptionTrackRef.current = null;
-    appliedCaptionDefaultForVideoRef.current = '';
-    appliedSavedQualityForVideoRef.current = '';
-    userToggledCaptionsRef.current = false;
-    setCaptionsAvailable(false);
-    setQualityOptions([]);
-    setSelectedQualityId('auto');
-    setActiveQualityLabel(null);
-    setIsQualityMenuOpen(false);
     setVideoTitle('');
     setCurrentTime(0);
     setDuration(0);
@@ -1214,63 +1026,7 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
     }
   };
 
-  const handleToggleCaptions = useCallback(() => {
-    notifyControlsInteraction();
-    const next = !captionsEnabledRef.current;
-    captionsEnabledRef.current = next;
-    userToggledCaptionsRef.current = true;
-    setCaptionsEnabled(next);
-    saveCaptionPreference(next);
-
-    const player = playerRef.current;
-    if (!player || !playerReadyRef.current) return;
-
-    try {
-      if (next) {
-        player.loadModule?.('captions');
-        const tracks = getYTCaptionTracks(player);
-        const track = preferredCaptionTrackRef.current || pickPreferredYTTrack(tracks);
-        if (track) {
-          preferredCaptionTrackRef.current = track;
-          player.setOption?.('captions', 'track', track);
-        }
-      } else {
-        player.setOption?.('captions', 'track', {});
-        player.unloadModule?.('captions');
-      }
-    } catch {
-      // Ignore caption toggle errors when player has no tracks
-    }
-  }, [notifyControlsInteraction]);
-
-  const handleSelectQuality = useCallback(
-    (option: QualityOption) => {
-      notifyControlsInteraction();
-      setSelectedQualityId(option.id);
-      if (option.id === 'auto') {
-        saveQualityPreference(null);
-      } else {
-        saveQualityPreference(option.label);
-      }
-
-      const player = playerRef.current;
-      if (!player || !playerReadyRef.current) return;
-
-      try {
-        if (option.id === 'auto') {
-          player.setPlaybackQuality?.('default');
-        } else {
-          player.setPlaybackQuality?.(option.id);
-        }
-      } catch {
-        // Ignore quality switch errors
-      }
-    },
-    [notifyControlsInteraction]
-  );
-
   const toggleFullscreen = useCallback(async () => {
-    setIsQualityMenuOpen(false);
     const el = stageRef.current as WebkitFullscreenElement | null;
     if (!el) return;
 
@@ -1580,8 +1336,6 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
                 messages={messages}
                 selfId={participantId}
                 onSendMessage={onSendMessage}
-                chatError={chatError}
-                onClearChatError={onClearChatError}
                 onClose={onToggleFullscreenChat}
               />
             </div>
@@ -1597,9 +1351,7 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
               notifyControlsInteraction();
             }}
             onPointerDown={() => notifyControlsInteraction()}
-            className={`absolute bottom-0 inset-x-0 ${
-              isQualityMenuOpen ? 'z-40' : 'z-30'
-            } w-full bg-gradient-to-t from-black/90 via-black/65 to-transparent pt-8 pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] flex flex-col gap-1.5 transition-opacity duration-300 ${
+            className={`absolute bottom-0 inset-x-0 z-30 w-full bg-gradient-to-t from-black/90 via-black/65 to-transparent pt-8 pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] flex flex-col gap-1.5 transition-opacity duration-300 ${
               fullscreenControlsVisible
                 ? 'opacity-100 pointer-events-auto'
                 : 'opacity-0 pointer-events-none'
@@ -1743,20 +1495,6 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
                   className="zarko-range hidden sm:block w-16 md:w-20"
                 />
 
-                <PlayerExtraControls
-                  captionsEnabled={captionsEnabled}
-                  captionsAvailable={captionsAvailable}
-                  onToggleCaptions={handleToggleCaptions}
-                  selectedQualityId={selectedQualityId}
-                  activeQualityLabel={activeQualityLabel}
-                  qualityOptions={qualityOptions}
-                  onSelectQuality={handleSelectQuality}
-                  isMenuOpen={isQualityMenuOpen}
-                  onMenuOpenChange={setIsQualityMenuOpen}
-                  variant="fullscreen"
-                  onInteract={notifyControlsInteraction}
-                />
-
                 <button
                   type="button"
                   onClick={() => void toggleFullscreen()}
@@ -1774,9 +1512,7 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
       {/* Normal-mode YouTube Custom Transport Bar (hidden in fullscreen) */}
       {!isFullscreen && (
         <div
-          className={`${
-            isQualityMenuOpen ? 'z-40' : 'z-30'
-          } w-full bg-[#2A2D2C]/95 border-t border-[#CBCFCD]/15 px-2.5 sm:px-4 py-2 flex flex-col gap-1.5 shrink-0`}
+          className="z-30 w-full bg-[#2A2D2C]/95 border-t border-[#CBCFCD]/15 px-2.5 sm:px-4 py-2 flex flex-col gap-1.5 shrink-0"
         >
           <div className="flex items-center gap-2.5">
             <span className="text-[11px] font-mono-tabular text-[#CBCFCD]/85 whitespace-nowrap shrink-0">
@@ -1910,19 +1646,6 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
                 }}
                 aria-label="Volume"
                 className="zarko-range hidden sm:block w-16 md:w-20"
-              />
-
-              <PlayerExtraControls
-                captionsEnabled={captionsEnabled}
-                captionsAvailable={captionsAvailable}
-                onToggleCaptions={handleToggleCaptions}
-                selectedQualityId={selectedQualityId}
-                activeQualityLabel={activeQualityLabel}
-                qualityOptions={qualityOptions}
-                onSelectQuality={handleSelectQuality}
-                isMenuOpen={isQualityMenuOpen}
-                onMenuOpenChange={setIsQualityMenuOpen}
-                variant="normal"
               />
 
               <button

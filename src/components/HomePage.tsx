@@ -1,12 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { onAuthStateChanged } from 'firebase/auth';
+import React, { useState } from 'react';
 import { ArrowRight, Plus, Users } from 'lucide-react';
-import { isOwnerEmail, OWNER_EMAIL } from '../config/owner';
-import { auth, formatFirebaseError } from '../lib/firebase';
+import { formatFirebaseError } from '../lib/firebase';
 import { extractRoomCode } from '../lib/roomService';
-import { OwnerAuthModal } from './OwnerAuthModal';
-import { OwnerDashboard } from './OwnerDashboard';
-import { PWAInstallButton } from './PWAInstallButton';
 
 interface HomePageProps {
   onCreateRoom: (displayName: string) => Promise<void>;
@@ -21,40 +16,6 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
   const [roomInput, setRoomInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [ownerEmailSignedIn, setOwnerEmailSignedIn] = useState<string | null>(() => {
-    const email = auth.currentUser?.email;
-    return isOwnerEmail(email) ? (email ?? OWNER_EMAIL) : null;
-  });
-  const [showOwnerLogin, setShowOwnerLogin] = useState(false);
-  const [showOwnerDashboard, setShowOwnerDashboard] = useState(false);
-  const logoTapTimestampsRef = useRef<number[]>([]);
-
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
-      if (user && isOwnerEmail(user.email)) {
-        setOwnerEmailSignedIn(user.email ?? OWNER_EMAIL);
-      } else {
-        setOwnerEmailSignedIn(null);
-      }
-    });
-    return () => unsub();
-  }, []);
-
-  const handleLogoTap = () => {
-    const now = Date.now();
-    const recentTaps = logoTapTimestampsRef.current.filter((t) => now - t <= 3000);
-    recentTaps.push(now);
-    logoTapTimestampsRef.current = recentTaps;
-
-    if (recentTaps.length >= 5) {
-      logoTapTimestampsRef.current = [];
-      if (ownerEmailSignedIn) {
-        setShowOwnerDashboard(true);
-      } else {
-        setShowOwnerLogin(true);
-      }
-    }
-  };
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -92,10 +53,6 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
     } catch (err) {
       if (err instanceof Error && err.message === 'Room not found') {
         setError('Room not found. Check the room code and try again.');
-      } else if (err instanceof Error && err.message === 'This room has been closed') {
-        setError('This room has been closed.');
-      } else if (err instanceof Error && err.message === 'Room has ended') {
-        setError('This room has ended.');
       } else if (err instanceof Error && err.message === 'Room is full') {
         setError('Room is full.');
       } else {
@@ -108,20 +65,13 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
   return (
     <div className="min-h-dvh w-full matte-canvas text-[#0D0D0D] flex flex-col justify-between px-5 py-6 sm:px-10 sm:py-8">
       {/* Minimal Top Bar */}
-      <header className="w-full max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 shrink-0">
-          <img
-            src="/assets/aistudio/zarko_logo_recolor_fbb2faa6.png"
-            alt="ZARKO Studio logo"
-            draggable={false}
-            onClick={handleLogoTap}
-            className="w-9 h-9 sm:w-11 sm:h-11 rounded-md object-contain select-none shrink-0"
-          />
-          <span className="font-display text-xs sm:text-sm font-bold uppercase tracking-[0.14em] text-[#0D0D0D] whitespace-nowrap shrink-0">
-            ZARKO STUDIO
-          </span>
-        </div>
-        <PWAInstallButton />
+      <header className="w-full max-w-5xl mx-auto flex items-center justify-between">
+        <span className="font-display text-xs sm:text-sm font-bold uppercase tracking-[0.14em] text-[#0D0D0D]">
+          ZARKO STUDIO
+        </span>
+        <span className="font-hindi text-xs sm:text-sm font-normal text-[#0D0D0D]/75">
+          ज़ारको स्टूडियो
+        </span>
       </header>
 
       {/* Main Centered Hero */}
@@ -198,7 +148,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
               type="text"
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
-              placeholder="e.g., Prince"
+              placeholder="e.g., Aarav"
               maxLength={32}
               autoFocus
               className="w-full px-4 py-3.5 rounded-2xl bg-[#0D0D0D]/60 border border-[#CBCFCD]/20 text-sm text-[#CBCFCD] placeholder:text-[#CBCFCD]/40 focus:outline-none focus:border-[#CBCFCD]/70 transition-colors"
@@ -288,39 +238,13 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
       </main>
 
       {/* Clean Matte Footer Metadata */}
-      <footer className="w-full max-w-5xl mx-auto flex flex-col items-center gap-1.5 text-xs font-light text-[#0D0D0D]/65 py-2 text-center">
-        <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1">
-          <span>Real-Time Sync</span>
-          <span aria-hidden="true">·</span>
-          <span>Local Movie Playback</span>
-          <span aria-hidden="true">·</span>
-          <span>Live Chat</span>
-        </div>
-        <p className="text-[11px] text-[#0D0D0D]/55">
-          Room activity and chat messages are saved.
-        </p>
+      <footer className="w-full max-w-5xl mx-auto flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs font-light text-[#0D0D0D]/65 py-2">
+        <span>Real-Time Sync</span>
+        <span aria-hidden="true">·</span>
+        <span>Local Movie Playback</span>
+        <span aria-hidden="true">·</span>
+        <span>Live Chat</span>
       </footer>
-
-      <OwnerAuthModal
-        isOpen={showOwnerLogin}
-        onSuccess={() => {
-          setShowOwnerLogin(false);
-          setShowOwnerDashboard(true);
-        }}
-        onClose={() => setShowOwnerLogin(false)}
-      />
-
-      {ownerEmailSignedIn && (
-        <OwnerDashboard
-          isOpen={showOwnerDashboard}
-          ownerEmail={ownerEmailSignedIn}
-          onClose={() => setShowOwnerDashboard(false)}
-          onLoggedOut={() => {
-            setShowOwnerDashboard(false);
-            setShowOwnerLogin(false);
-          }}
-        />
-      )}
     </div>
   );
 };

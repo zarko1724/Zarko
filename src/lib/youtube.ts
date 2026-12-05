@@ -64,12 +64,6 @@ export function extractYouTubeVideoId(rawInput: string): string | null {
   return null;
 }
 
-export interface YTCaptionTrack {
-  languageCode: string;
-  languageName?: string;
-  displayName?: string;
-}
-
 export interface YTPlayerInstance {
   destroy: () => void;
   loadVideoById: (videoId: string, startSeconds?: number) => void;
@@ -88,14 +82,6 @@ export interface YTPlayerInstance {
   isMuted: () => boolean;
   setVolume: (volume: number) => void;
   getVolume: () => number;
-  getAvailableQualityLevels?: () => string[];
-  getPlaybackQuality?: () => string;
-  setPlaybackQuality?: (suggestedQuality: string) => void;
-  getOptions?: (module?: string) => string[];
-  getOption?: (module: string, option: string) => unknown;
-  setOption?: (module: string, option: string, value: unknown) => void;
-  loadModule?: (module: string) => void;
-  unloadModule?: (module: string) => void;
 }
 
 export interface YTNamespace {
@@ -110,8 +96,6 @@ export interface YTNamespace {
         onReady?: (event: { target: YTPlayerInstance }) => void;
         onStateChange?: (event: { target: YTPlayerInstance; data: number }) => void;
         onPlaybackRateChange?: (event: { target: YTPlayerInstance; data: number }) => void;
-        onPlaybackQualityChange?: (event: { target: YTPlayerInstance; data: string }) => void;
-        onApiChange?: (event: { target: YTPlayerInstance }) => void;
         onError?: (event: { target: YTPlayerInstance; data: number }) => void;
       };
     }
