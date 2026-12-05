@@ -82,6 +82,15 @@ export interface YTPlayerInstance {
   isMuted: () => boolean;
   setVolume: (volume: number) => void;
   getVolume: () => number;
+  getAvailableQualityLevels?: () => string[];
+  getPlaybackQuality?: () => string;
+  setPlaybackQuality?: (suggestedQuality: string) => void;
+  setPlaybackQualityRange?: (minQuality: string, maxQuality?: string) => void;
+  loadModule?: (moduleName: string) => void;
+  unloadModule?: (moduleName: string) => void;
+  getOptions?: (moduleName?: string) => string[];
+  getOption?: (moduleName: string, option: string) => unknown;
+  setOption?: (moduleName: string, option: string, value: unknown) => void;
 }
 
 export interface YTNamespace {
@@ -96,6 +105,8 @@ export interface YTNamespace {
         onReady?: (event: { target: YTPlayerInstance }) => void;
         onStateChange?: (event: { target: YTPlayerInstance; data: number }) => void;
         onPlaybackRateChange?: (event: { target: YTPlayerInstance; data: number }) => void;
+        onPlaybackQualityChange?: (event: { target: YTPlayerInstance; data: string }) => void;
+        onApiChange?: (event: { target: YTPlayerInstance }) => void;
         onError?: (event: { target: YTPlayerInstance; data: number }) => void;
       };
     }

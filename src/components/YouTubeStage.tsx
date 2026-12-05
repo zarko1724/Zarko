@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   Link2,
   Maximize,
   MessageSquare,
@@ -9,6 +10,7 @@ import {
   Play,
   RotateCcw,
   RotateCw,
+  Settings,
   Tv,
   Volume2,
   VolumeX,
@@ -68,6 +70,22 @@ const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5];
 const APPLYING_REMOTE_RESET_MS = 500;
 const CONTROLS_AUTOHIDE_MS = 5000;
 const UI_POLL_MS = 500;
+const QUALITY_LABELS: Record<string, string> = {
+  auto: 'Auto',
+  tiny: '144p',
+  small: '240p',
+  medium: '360p',
+  large: '480p',
+  hd720: '720p',
+  hd1080: '1080p',
+  hd1440: '1440p (2K)',
+  hd2160: '2160p (4K)',
+  highres: 'higher than 4K',
+};
+
+function formatQualityLabel(quality: string): string {
+  return QUALITY_LABELS[quality] || quality;
+}
 
 function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '00:00';
@@ -160,6 +178,15 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
   // Single controls auto-hide timer ref
   const controlsAutoHideTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
+  // Local-only Captions & Quality refs/state
+  const captionsEnabledRef = useRef(false);
+  const hasCaptionsRef = useRef(false);
+  const captionsProbeVideoIdRef = useRef<string>('');
+  const captionsProbePlayingVideoIdRef = useRef<string>('');
+  const captionsProbeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const qualityMenuOpenRef = useRef(false);
+  const qualityMenuContainerRef = useRef<HTMLDivElement | null>(null);
+
   const [linkInput, setLinkInput] = useState('');
   const [linkError, setLinkError] = useState<string | null>(null);
   const [activeVideoId, setActiveVideoId] = useState<string>(() => ytPlayback?.videoId || '');
@@ -178,6 +205,11 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [localAdPlaying, setLocalAdPlaying] = useState(false);
   const [showAdFinishedBanner, setShowAdFinishedBanner] = useState(false);
+  const [captionsEnabled, setCaptionsEnabled] = useState(false);
+  const [hasCaptions, setHasCaptions] = useState(false);
+  const [availableQualities, setAvailableQualities] = useState<string[]>(['auto']);
+  const [currentQuality, setCurrentQuality] = useState<string>('auto');
+  const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
 
   const isFullscreen = isNativeFullscreen || isPseudoFullscreen;
 
@@ -188,6 +220,7 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
   isFullscreenChatOpenRef.current = isFullscreenChatOpen;
   volumeRef.current = volume;
   mutedRef.current = muted;
+  qualityMenuOpenRef.current = qualityMenuOpen;
 
   const clearControlsAutoHide = useCallback(() => {
     if (controlsAutoHideTimerRef.current) {
@@ -203,7 +236,8 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
       if (
         isDraggingSeekRef.current ||
         Boolean(partnerToastRef.current) ||
-        isFullscreenChatOpenRef.current
+        isFullscreenChatOpenRef.current ||
+        qualityMenuOpenRef.current
       ) {
         scheduleControlsAutoHide();
         return;
@@ -264,6 +298,7 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
     return () => {
       if (remoteApplyTimerRef.current) clearTimeout(remoteApplyTimerRef.current);
       if (autoplayCheckTimerRef.current) clearTimeout(autoplayCheckTimerRef.current);
+      if (captionsProbeTimerRef.current) clearTimeout(captionsProbeTimerRef.current);
       clearControlsAutoHide();
       void onSetAdPlaying(false);
       if (playerRef.current) {
@@ -326,6 +361,138 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
       }
     }, 900);
   }, []);
+
+  const refreshQualityState = useCallback((player: YTPlayerInstance) => {
+    try {
+      const raw =
+        typeof player.getAvailableQualityLevels === 'function'
+          ? player.getAvailableQualityLevels()
+          : [];
+      const offered = Array.isArray(raw)
+        ? Array.from(
+            new Set(
+              raw.filter(
+                (q): q is string => typeof q === 'string' && q.length > 0 && q !== 'auto' && q !== 'unknown'
+              )
+            )
+          )
+        : [];
+      setAvailableQualities([...offered, 'auto']);
+
+      const activeQuality =
+        typeof player.getPlaybackQuality === 'function' ? player.getPlaybackQuality() : '';
+      if (activeQuality && activeQuality !== 'unknown') {
+        setCurrentQuality(activeQuality);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const inspectCaptions = useCallback(
+    (player: YTPlayerInstance, allowProbe: boolean, forcePlayingProbe = false) => {
+      try {
+        const currentVid = loadedVideoIdRef.current;
+        if (!currentVid) return;
+
+        const modules = typeof player.getOptions === 'function' ? player.getOptions() : [];
+        const hasCaptionsModule = Array.isArray(modules) && modules.includes('captions');
+
+        if (hasCaptionsModule) {
+          const trackList =
+            typeof player.getOption === 'function'
+              ? player.getOption('captions', 'tracklist')
+              : undefined;
+          if (Array.isArray(trackList)) {
+            const available = trackList.length > 0;
+            hasCaptionsRef.current = available;
+            setHasCaptions(available);
+            captionsProbeVideoIdRef.current = currentVid;
+            if (captionsProbeTimerRef.current) {
+              clearTimeout(captionsProbeTimerRef.current);
+              captionsProbeTimerRef.current = undefined;
+            }
+
+            if (!available) {
+              if (captionsEnabledRef.current) {
+                captionsEnabledRef.current = false;
+                setCaptionsEnabled(false);
+              }
+              player.unloadModule?.('captions');
+            } else if (!captionsEnabledRef.current) {
+              player.unloadModule?.('captions');
+            } else {
+              const activeTrack = player.getOption?.('captions', 'track') as
+                | { languageCode?: string }
+                | undefined;
+              if (!activeTrack?.languageCode && trackList[0] && typeof trackList[0] === 'object') {
+                const firstLang = (trackList[0] as { languageCode?: string }).languageCode;
+                if (firstLang) {
+                  player.setOption?.('captions', 'track', { languageCode: firstLang });
+                }
+              }
+            }
+          }
+          return;
+        }
+
+        if (allowProbe && (captionsProbeVideoIdRef.current !== currentVid || forcePlayingProbe)) {
+          captionsProbeVideoIdRef.current = currentVid;
+          player.loadModule?.('captions');
+          if (captionsProbeTimerRef.current) {
+            clearTimeout(captionsProbeTimerRef.current);
+          }
+          captionsProbeTimerRef.current = setTimeout(() => {
+            captionsProbeTimerRef.current = undefined;
+            if (!playerRef.current || !playerReadyRef.current) return;
+            if (loadedVideoIdRef.current !== currentVid) return;
+            try {
+              const loadedModules = playerRef.current.getOptions?.() || [];
+              if (Array.isArray(loadedModules) && loadedModules.includes('captions')) {
+                const tracks = playerRef.current.getOption?.('captions', 'tracklist');
+                const available = Array.isArray(tracks) && tracks.length > 0;
+                hasCaptionsRef.current = available;
+                setHasCaptions(available);
+                if (!captionsEnabledRef.current || !available) {
+                  playerRef.current.unloadModule?.('captions');
+                }
+              } else if (!captionsEnabledRef.current) {
+                playerRef.current.unloadModule?.('captions');
+              }
+            } catch {
+              // ignore
+            }
+          }, 750);
+        }
+      } catch {
+        // ignore
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!qualityMenuOpen) return;
+    const handleOutsidePointerDown = (e: PointerEvent) => {
+      if (
+        qualityMenuContainerRef.current &&
+        !qualityMenuContainerRef.current.contains(e.target as Node)
+      ) {
+        setQualityMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setQualityMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', handleOutsidePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handleOutsidePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [qualityMenuOpen]);
 
   // Initialize official YouTube IFrame Player once an activeVideoId exists
   useEffect(() => {
@@ -396,6 +563,8 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
                   mainVideoDurationRef.current = dur;
                   setDuration(dur);
                 }
+                refreshQualityState(event.target);
+                inspectCaptions(event.target, true);
               } catch {
                 // ignore
               }
@@ -449,12 +618,21 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
                 } catch {
                   // ignore
                 }
+                if (
+                  !hasCaptionsRef.current &&
+                  captionsProbePlayingVideoIdRef.current !== loadedVideoIdRef.current
+                ) {
+                  captionsProbePlayingVideoIdRef.current = loadedVideoIdRef.current;
+                  inspectCaptions(event.target, true, true);
+                }
               } else if (
                 event.data === api.PlayerState.PAUSED ||
                 event.data === api.PlayerState.ENDED
               ) {
                 setLocalIsPlaying(false);
               }
+
+              refreshQualityState(event.target);
 
               if (isApplyingRemoteRef.current) {
                 scheduleApplyingRemoteReset();
@@ -466,6 +644,15 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
               if (isApplyingRemoteRef.current) {
                 scheduleApplyingRemoteReset();
               }
+            },
+            onPlaybackQualityChange: (event) => {
+              if (event.data && event.data !== 'unknown') {
+                setCurrentQuality(event.data);
+              }
+              refreshQualityState(event.target);
+            },
+            onApiChange: (event) => {
+              inspectCaptions(event.target, false);
             },
             onError: (event) => {
               const code = event.data;
@@ -491,7 +678,13 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [activeVideoId, scheduleApplyingRemoteReset, scheduleAutoplayVerification]);
+  }, [
+    activeVideoId,
+    inspectCaptions,
+    refreshQualityState,
+    scheduleApplyingRemoteReset,
+    scheduleAutoplayVerification,
+  ]);
 
   // Apply ONLY genuine remote YouTube playback events (strict event-based sync, zero auto-drift)
   useEffect(() => {
@@ -542,6 +735,15 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
       setAutoplayBlocked(false);
       setCurrentTime(ytPlayback.currentTime);
       setDuration(0);
+      captionsEnabledRef.current = false;
+      setCaptionsEnabled(false);
+      hasCaptionsRef.current = false;
+      setHasCaptions(false);
+      captionsProbeVideoIdRef.current = '';
+      captionsProbePlayingVideoIdRef.current = '';
+      setAvailableQualities(['auto']);
+      setCurrentQuality('auto');
+      setQualityMenuOpen(false);
       setActiveVideoId(ytPlayback.videoId);
 
       const player = playerRef.current;
@@ -850,6 +1052,15 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
     setVideoTitle('');
     setCurrentTime(0);
     setDuration(0);
+    captionsEnabledRef.current = false;
+    setCaptionsEnabled(false);
+    hasCaptionsRef.current = false;
+    setHasCaptions(false);
+    captionsProbeVideoIdRef.current = '';
+    captionsProbePlayingVideoIdRef.current = '';
+    setAvailableQualities(['auto']);
+    setCurrentQuality('auto');
+    setQualityMenuOpen(false);
     setActiveVideoId(extracted);
 
     if (playerRef.current && playerReadyRef.current) {
@@ -994,6 +1205,108 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
     });
   };
 
+  // Local-only Captions (CC) toggle via official YouTube IFrame API (no Firestore sync)
+  const handleToggleCaptions = () => {
+    const player = playerRef.current;
+    if (!player || !playerReadyRef.current || !hasCaptionsRef.current) return;
+    if (!activeVideoId || Boolean(playerError) || localAdPlaying || partnerAdPlaying) return;
+
+    hasUserInteractedRef.current = true;
+    notifyControlsInteraction();
+
+    const next = !captionsEnabledRef.current;
+    captionsEnabledRef.current = next;
+    setCaptionsEnabled(next);
+
+    try {
+      if (next) {
+        player.loadModule?.('captions');
+        const trackList = player.getOption?.('captions', 'tracklist');
+        if (Array.isArray(trackList) && trackList.length > 0) {
+          const activeTrack = player.getOption?.('captions', 'track') as
+            | { languageCode?: string }
+            | undefined;
+          if (!activeTrack?.languageCode && trackList[0] && typeof trackList[0] === 'object') {
+            const firstLang = (trackList[0] as { languageCode?: string }).languageCode;
+            if (firstLang) {
+              player.setOption?.('captions', 'track', { languageCode: firstLang });
+            }
+          }
+        }
+      } else {
+        player.unloadModule?.('captions');
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  // Local-only Video Quality selection via official YouTube IFrame API (no Firestore sync)
+  const handleSelectQuality = (quality: string) => {
+    const player = playerRef.current;
+    if (!player || !playerReadyRef.current) return;
+    if (!activeVideoId || Boolean(playerError) || localAdPlaying || partnerAdPlaying) return;
+
+    hasUserInteractedRef.current = true;
+    notifyControlsInteraction();
+    setQualityMenuOpen(false);
+
+    const YT = ytApiRef.current;
+    let savedTime = currentTime;
+    let wasPlaying = localIsPlaying;
+
+    try {
+      const t = player.getCurrentTime();
+      if (Number.isFinite(t) && t >= 0) {
+        savedTime = t;
+      }
+      if (YT) {
+        const st = player.getPlayerState();
+        wasPlaying = st === YT.PlayerState.PLAYING || st === YT.PlayerState.BUFFERING;
+      }
+    } catch {
+      // fallback to state
+    }
+
+    try {
+      if (quality === 'auto') {
+        if (typeof player.setPlaybackQualityRange === 'function') {
+          player.setPlaybackQualityRange('tiny', 'highres');
+        }
+        if (typeof player.setPlaybackQuality === 'function') {
+          player.setPlaybackQuality('default');
+        }
+      } else if (typeof player.setPlaybackQualityRange === 'function') {
+        player.setPlaybackQualityRange(quality, quality);
+      } else if (typeof player.setPlaybackQuality === 'function') {
+        player.setPlaybackQuality(quality);
+      }
+
+      const afterTime = player.getCurrentTime();
+      if (Number.isFinite(afterTime) && Math.abs(afterTime - savedTime) > 1.2) {
+        player.seekTo(savedTime, true);
+      }
+      if (wasPlaying) {
+        player.playVideo();
+      }
+    } catch {
+      try {
+        player.setPlaybackQuality?.(quality === 'auto' ? 'default' : quality);
+        if (wasPlaying) {
+          player.playVideo();
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    setTimeout(() => {
+      if (playerRef.current && playerReadyRef.current) {
+        refreshQualityState(playerRef.current);
+      }
+    }, 350);
+  };
+
   const handleTapToStart = () => {
     hasUserInteractedRef.current = true;
     setAutoplayBlocked(false);
@@ -1098,6 +1411,14 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
   const displayedTime = seekPreviewTime !== null ? seekPreviewTime : currentTime;
   const controlsDisabled =
     !activeVideoId || Boolean(playerError) || localAdPlaying || partnerAdPlaying;
+
+  useEffect(() => {
+    if (controlsDisabled) {
+      setQualityMenuOpen(false);
+    }
+  }, [controlsDisabled]);
+
+  const activeTickQuality = availableQualities.includes(currentQuality) ? currentQuality : 'auto';
 
   let adBannerText: string | null = null;
   if (localAdPlaying && partnerAdPlaying) {
@@ -1463,6 +1784,84 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
               </div>
 
               <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                <span
+                  title={
+                    !hasCaptions
+                      ? 'No captions available'
+                      : captionsEnabled
+                        ? 'Turn captions off'
+                        : 'Turn captions on'
+                  }
+                  className="inline-flex shrink-0"
+                >
+                  <button
+                    type="button"
+                    onClick={handleToggleCaptions}
+                    disabled={controlsDisabled || !hasCaptions}
+                    aria-label={!hasCaptions ? 'No captions available' : 'Toggle captions'}
+                    aria-pressed={captionsEnabled}
+                    className={`px-2.5 h-8 rounded-full border text-[11px] font-mono-tabular font-semibold transition-colors shrink-0 ${
+                      captionsEnabled && hasCaptions
+                        ? 'bg-[#F2644E]/20 border-[#F2644E] text-[#F2644E]'
+                        : 'bg-[#0D0D0D]/85 hover:bg-[#0D0D0D] border-[#CBCFCD]/25 text-[#CBCFCD]'
+                    } ${controlsDisabled || !hasCaptions ? 'opacity-40 cursor-not-allowed' : ''}`}
+                  >
+                    CC
+                  </button>
+                </span>
+
+                <div ref={qualityMenuContainerRef} className="relative shrink-0">
+                  <button
+                    type="button"
+                    disabled={controlsDisabled}
+                    onClick={() => {
+                      notifyControlsInteraction();
+                      if (playerRef.current && playerReadyRef.current) {
+                        refreshQualityState(playerRef.current);
+                      }
+                      setQualityMenuOpen((open) => !open);
+                    }}
+                    aria-label="Video quality"
+                    aria-expanded={qualityMenuOpen}
+                    aria-haspopup="menu"
+                    title={`Quality: ${formatQualityLabel(activeTickQuality)}`}
+                    className={`w-8 h-8 rounded-full border flex items-center justify-center transition-colors shrink-0 ${
+                      qualityMenuOpen
+                        ? 'bg-[#F2644E]/20 border-[#F2644E] text-[#F2644E]'
+                        : 'bg-[#0D0D0D]/85 hover:bg-[#0D0D0D] border-[#CBCFCD]/25 text-[#CBCFCD]'
+                    } ${controlsDisabled ? 'opacity-40 cursor-not-allowed' : ''}`}
+                  >
+                    <Settings className="w-3.5 h-3.5" />
+                  </button>
+
+                  {qualityMenuOpen && !controlsDisabled && (
+                    <div
+                      role="menu"
+                      aria-label="Video quality options"
+                      className="absolute bottom-full right-0 mb-2 z-50 min-w-[155px] max-h-56 overflow-y-auto rounded-xl bg-[#2A2D2C] border border-[#CBCFCD]/25 shadow-2xl py-1"
+                    >
+                      {availableQualities.map((q) => {
+                        const isSelected = q === activeTickQuality;
+                        return (
+                          <button
+                            key={q}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={isSelected}
+                            onClick={() => handleSelectQuality(q)}
+                            className="w-full px-3 py-1.5 text-left text-xs text-[#CBCFCD] hover:bg-[#0D0D0D]/70 flex items-center justify-between gap-3 transition-colors"
+                          >
+                            <span className="whitespace-nowrap">{formatQualityLabel(q)}</span>
+                            <span className="w-3.5 h-3.5 flex items-center justify-center shrink-0">
+                              {isSelected && <Check className="w-3.5 h-3.5 text-[#F2644E]" />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
                 <button
                   type="button"
                   onClick={() => {
@@ -1620,6 +2019,83 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <span
+                title={
+                  !hasCaptions
+                    ? 'No captions available'
+                    : captionsEnabled
+                      ? 'Turn captions off'
+                      : 'Turn captions on'
+                }
+                className="inline-flex shrink-0"
+              >
+                <button
+                  type="button"
+                  onClick={handleToggleCaptions}
+                  disabled={controlsDisabled || !hasCaptions}
+                  aria-label={!hasCaptions ? 'No captions available' : 'Toggle captions'}
+                  aria-pressed={captionsEnabled}
+                  className={`px-2.5 h-8 rounded-full border text-[11px] font-mono-tabular font-semibold transition-colors shrink-0 ${
+                    captionsEnabled && hasCaptions
+                      ? 'bg-[#F2644E]/20 border-[#F2644E] text-[#F2644E]'
+                      : 'bg-[#0D0D0D] hover:bg-[#0D0D0D]/80 border-[#CBCFCD]/20 text-[#CBCFCD]'
+                  } ${controlsDisabled || !hasCaptions ? 'opacity-40 cursor-not-allowed' : ''}`}
+                >
+                  CC
+                </button>
+              </span>
+
+              <div ref={qualityMenuContainerRef} className="relative shrink-0">
+                <button
+                  type="button"
+                  disabled={controlsDisabled}
+                  onClick={() => {
+                    if (playerRef.current && playerReadyRef.current) {
+                      refreshQualityState(playerRef.current);
+                    }
+                    setQualityMenuOpen((open) => !open);
+                  }}
+                  aria-label="Video quality"
+                  aria-expanded={qualityMenuOpen}
+                  aria-haspopup="menu"
+                  title={`Quality: ${formatQualityLabel(activeTickQuality)}`}
+                  className={`w-8 h-8 rounded-full border flex items-center justify-center transition-colors shrink-0 ${
+                    qualityMenuOpen
+                      ? 'bg-[#F2644E]/20 border-[#F2644E] text-[#F2644E]'
+                      : 'bg-[#0D0D0D] hover:bg-[#0D0D0D]/80 border-[#CBCFCD]/20 text-[#CBCFCD]'
+                  } ${controlsDisabled ? 'opacity-40 cursor-not-allowed' : ''}`}
+                >
+                  <Settings className="w-3.5 h-3.5" />
+                </button>
+
+                {qualityMenuOpen && !controlsDisabled && (
+                  <div
+                    role="menu"
+                    aria-label="Video quality options"
+                    className="absolute bottom-full right-0 mb-2 z-50 min-w-[155px] max-h-56 overflow-y-auto rounded-xl bg-[#2A2D2C] border border-[#CBCFCD]/25 shadow-2xl py-1"
+                  >
+                    {availableQualities.map((q) => {
+                      const isSelected = q === activeTickQuality;
+                      return (
+                        <button
+                          key={q}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={isSelected}
+                          onClick={() => handleSelectQuality(q)}
+                          className="w-full px-3 py-1.5 text-left text-xs text-[#CBCFCD] hover:bg-[#0D0D0D]/70 flex items-center justify-between gap-3 transition-colors"
+                        >
+                          <span className="whitespace-nowrap">{formatQualityLabel(q)}</span>
+                          <span className="w-3.5 h-3.5 flex items-center justify-center shrink-0">
+                            {isSelected && <Check className="w-3.5 h-3.5 text-[#F2644E]" />}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
               <button
                 type="button"
                 onClick={() => setMuted((m) => !m)}
