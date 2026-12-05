@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { FileVideo, LogOut, Share2, Tv, Users, WifiOff, X } from 'lucide-react';
 import { useWatchParty } from '../hooks/useWatchParty';
 import { ChatPanel } from './ChatPanel';
@@ -27,9 +27,6 @@ export const RoomPage: React.FC<RoomPageProps> = ({
   const [inviteDismissedOrToggled, setInviteDismissedOrToggled] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isFullscreenChatOpen, setIsFullscreenChatOpen] = useState(false);
-  const [showJoinSavedToast, setShowJoinSavedToast] = useState(false);
-  const joinToastShownRef = useRef(false);
-  const joinToastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const isChatVisible = !isFullscreen || isFullscreenChatOpen;
 
@@ -37,7 +34,6 @@ export const RoomPage: React.FC<RoomPageProps> = ({
     selfId,
     mode,
     joinError,
-    roomClosed,
     roomState,
     participants,
     partnerOnline,
@@ -49,8 +45,6 @@ export const RoomPage: React.FC<RoomPageProps> = ({
     connectionStatus,
     notice,
     clearNotice,
-    chatError,
-    clearChatError,
     partnerToast,
     clearPartnerToast,
     reportLocalFile,
@@ -74,25 +68,6 @@ export const RoomPage: React.FC<RoomPageProps> = ({
     }
   }, [partnerOnline, inviteDismissedOrToggled, showInvite]);
 
-  // Show automatic corner toast for 2 seconds on joining a room
-  useEffect(() => {
-    if (joinError || !roomState || joinToastShownRef.current) return;
-    joinToastShownRef.current = true;
-    setShowJoinSavedToast(true);
-    joinToastTimerRef.current = setTimeout(() => {
-      joinToastTimerRef.current = undefined;
-      setShowJoinSavedToast(false);
-    }, 2000);
-  }, [joinError, roomState]);
-
-  useEffect(() => {
-    return () => {
-      if (joinToastTimerRef.current) {
-        clearTimeout(joinToastTimerRef.current);
-      }
-    };
-  }, []);
-
   const handleToggleInvite = () => {
     setInviteDismissedOrToggled(true);
     setShowInvite((open) => !open);
@@ -110,52 +85,36 @@ export const RoomPage: React.FC<RoomPageProps> = ({
     }
   }, []);
 
-  // When closed while inside the room, exit fullscreen, show message, and redirect to main page
-  useEffect(() => {
-    if (!roomClosed) return;
-    if (typeof document !== 'undefined' && document.fullscreenElement) {
-      document.exitFullscreen?.().catch(() => {});
-    }
-    const timer = setTimeout(() => {
-      onLeave();
-    }, 2200);
-    return () => clearTimeout(timer);
-  }, [roomClosed, onLeave]);
-
   const handleLeave = () => {
     void leaveRoom();
     onLeave();
   };
 
-  if (joinError || roomClosed) {
-    const isClosedState = roomClosed || joinError === 'This room has been closed';
+  if (joinError) {
     return (
       <div className="h-dvh w-full matte-canvas text-[#0D0D0D] flex flex-col justify-between p-5 sm:p-8">
         <header className="w-full max-w-4xl mx-auto flex items-center justify-between">
           <span className="font-display text-xs sm:text-sm font-extrabold uppercase tracking-[0.12em] text-[#0D0D0D]">
             ZARKO STUDIO
           </span>
+          <span className="font-hindi text-xs text-[#0D0D0D]/65">ज़ारको स्टूडियो</span>
         </header>
 
         <main className="w-full max-w-md mx-auto my-auto text-center">
           <div className="rounded-3xl glossy-surface border border-[#0D0D0D]/40 p-7 sm:p-8 text-[#CBCFCD]">
             <h1 className="font-display text-xl sm:text-2xl font-extrabold uppercase tracking-tight">
-              {isClosedState
-                ? 'ROOM CLOSED'
-                : joinError === 'Room not found.'
-                  ? 'ROOM NOT FOUND'
-                  : joinError === 'This room has ended.'
-                    ? 'ROOM ENDED'
-                    : joinError === 'Room is full'
-                      ? 'ROOM IS FULL'
-                      : 'UNABLE TO JOIN'}
+              {joinError === 'Room not found.'
+                ? 'ROOM NOT FOUND'
+                : joinError === 'This room has ended.'
+                  ? 'ROOM ENDED'
+                  : joinError === 'Room is full'
+                    ? 'ROOM IS FULL'
+                    : 'UNABLE TO JOIN'}
             </h1>
             <p className="mt-3 text-sm font-light text-[#CBCFCD]/80">
-              {isClosedState
-                ? 'This room has been closed'
-                : joinError === 'Room is full'
-                  ? 'Room is full. Please ask the host or try another room.'
-                  : joinError}
+              {joinError === 'Room is full'
+                ? 'Room is full. Please ask the host or try another room.'
+                : joinError}
             </p>
             <div className="mt-6 flex flex-col items-center">
               <button
@@ -170,22 +129,9 @@ export const RoomPage: React.FC<RoomPageProps> = ({
           </div>
         </main>
 
-        <div className="h-4" aria-hidden="true" />
-      </div>
-    );
-  }
-
-  if (!roomState) {
-    return (
-      <div className="h-dvh w-full matte-canvas text-[#0D0D0D] flex flex-col items-center justify-center p-6">
-        <div className="rounded-3xl glossy-surface border border-[#0D0D0D]/40 px-8 py-6 text-center text-[#CBCFCD]">
-          <p className="font-display text-sm font-bold uppercase tracking-wider">
-            JOINING ROOM
-          </p>
-          <p className="mt-2 text-xs font-light text-[#CBCFCD]/75">
-            Connecting to Zarko Studio...
-          </p>
-        </div>
+        <footer className="text-center font-hindi text-xs text-[#0D0D0D]/55">
+          ज़ारको स्टूडियो
+        </footer>
       </div>
     );
   }
@@ -377,12 +323,10 @@ export const RoomPage: React.FC<RoomPageProps> = ({
                 ytPlayback={roomState?.ytPlayback ?? null}
                 messages={roomState?.messages || []}
                 unreadCount={unreadCount}
-                chatError={chatError}
                 isFullscreenChatOpen={isFullscreenChatOpen}
                 onFullscreenChange={handleFullscreenChange}
                 onToggleFullscreenChat={() => setIsFullscreenChatOpen((o) => !o)}
                 onSendMessage={sendChatMessage}
-                onClearChatError={clearChatError}
                 onSetAdPlaying={setAdPlayingState}
                 onEmitYouTubeAction={emitYouTubeAction}
                 onDismissToast={clearPartnerToast}
@@ -397,12 +341,10 @@ export const RoomPage: React.FC<RoomPageProps> = ({
                 playback={roomState?.playback ?? null}
                 messages={roomState?.messages || []}
                 unreadCount={unreadCount}
-                chatError={chatError}
                 isFullscreenChatOpen={isFullscreenChatOpen}
                 onFullscreenChange={handleFullscreenChange}
                 onToggleFullscreenChat={() => setIsFullscreenChatOpen((o) => !o)}
                 onSendMessage={sendChatMessage}
-                onClearChatError={clearChatError}
                 onReportLocalFile={reportLocalFile}
                 onEmitPlaybackAction={emitPlaybackAction}
                 onDismissToast={clearPartnerToast}
@@ -418,8 +360,6 @@ export const RoomPage: React.FC<RoomPageProps> = ({
               messages={roomState?.messages || []}
               selfId={selfId}
               onSendMessage={sendChatMessage}
-              chatError={chatError}
-              onClearChatError={clearChatError}
             />
           </div>
         )}
@@ -440,18 +380,6 @@ export const RoomPage: React.FC<RoomPageProps> = ({
           }}
           onClose={() => setShowParticipants(false)}
         />
-      )}
-
-      {/* Automatic 2-second join notice toast */}
-      {showJoinSavedToast && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed top-14 right-3 sm:top-16 sm:right-5 z-50 pointer-events-none rounded-full glossy-surface border border-[#CBCFCD]/25 px-3.5 py-2 shadow-xl flex items-center gap-2 text-[11px] sm:text-xs font-light text-[#CBCFCD]"
-        >
-          <span className="w-1.5 h-1.5 rounded-full coral-glow-dot shrink-0" aria-hidden="true" />
-          <span>Room activity and chat messages are saved.</span>
-        </div>
       )}
     </div>
   );

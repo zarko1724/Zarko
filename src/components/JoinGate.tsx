@@ -3,36 +3,22 @@ import { ArrowRight } from 'lucide-react';
 
 interface JoinGateProps {
   roomId: string;
-  onJoin: (options: { displayName: string }) => Promise<void> | void;
+  onJoin: (options: { displayName: string }) => void;
   onBackHome: () => void;
 }
 
 export const JoinGate: React.FC<JoinGateProps> = ({ roomId, onJoin, onBackHome }) => {
   const [displayName, setDisplayName] = useState('');
-  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (submitting) return;
     const trimmed = displayName.trim();
     if (!trimmed) {
       setError('Please enter your name to join the room.');
       return;
     }
-    try {
-      setSubmitting(true);
-      setError(null);
-      await onJoin({ displayName: trimmed });
-    } catch (err) {
-      console.error('[Zarko Studio JoinGate Error]', err);
-      const msg =
-        err instanceof Error && err.message
-          ? err.message
-          : 'Could not join room. Please try again.';
-      setError(msg);
-      setSubmitting(false);
-    }
+    onJoin({ displayName: trimmed });
   };
 
   return (
@@ -76,7 +62,7 @@ export const JoinGate: React.FC<JoinGateProps> = ({ roomId, onJoin, onBackHome }
                 setDisplayName(e.target.value);
                 if (error) setError(null);
               }}
-              placeholder="e.g., Komal"
+              placeholder="Your name"
               maxLength={32}
               autoFocus
               className="w-full px-4 py-3.5 rounded-2xl bg-[#0D0D0D]/60 border border-[#CBCFCD]/20 text-sm text-[#CBCFCD] placeholder:text-[#CBCFCD]/40 focus:outline-none focus:border-[#CBCFCD]/70 transition-colors"
@@ -90,10 +76,9 @@ export const JoinGate: React.FC<JoinGateProps> = ({ roomId, onJoin, onBackHome }
           <div className="mt-6 flex flex-col items-center">
             <button
               type="submit"
-              disabled={submitting}
-              className="w-full inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-full bg-[#0D0D0D] hover:bg-[#0D0D0D]/85 border border-[#CBCFCD]/15 text-sm font-medium text-[#CBCFCD] transition-all duration-200 disabled:opacity-50 min-h-[48px]"
+              className="w-full inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-full bg-[#0D0D0D] hover:bg-[#0D0D0D]/85 border border-[#CBCFCD]/15 text-sm font-medium text-[#CBCFCD] transition-all duration-200 min-h-[48px]"
             >
-              <span>{submitting ? 'Joining room...' : 'Join Room'}</span>
+              <span>Join Room</span>
               <ArrowRight className="w-4 h-4" />
             </button>
             <span className="mt-2 h-[2px] w-20 rounded-full coral-glow-strip" aria-hidden="true" />

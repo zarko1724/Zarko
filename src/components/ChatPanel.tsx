@@ -1,13 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Send, X } from 'lucide-react';
+import { Send, X } from 'lucide-react';
 import type { ChatMessage } from '../../shared/types';
 
 interface ChatPanelProps {
   messages: ChatMessage[];
   selfId: string;
-  onSendMessage: (text: string) => Promise<boolean> | void;
-  chatError?: string | null;
-  onClearChatError?: () => void;
+  onSendMessage: (text: string) => void;
   variant?: 'inline' | 'fullscreen-overlay';
   onClose?: () => void;
 }
@@ -27,13 +25,10 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   messages,
   selfId,
   onSendMessage,
-  chatError,
-  onClearChatError,
   variant = 'inline',
   onClose,
 }) => {
   const [draft, setDraft] = useState('');
-  const [sending, setSending] = useState(false);
   const listContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -43,19 +38,12 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     }
   }, [messages.length]);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = draft.trim();
-    if (!trimmed || sending) return;
-    setSending(true);
-    try {
-      const ok = await onSendMessage(trimmed);
-      if (ok !== false) {
-        setDraft('');
-      }
-    } finally {
-      setSending(false);
-    }
+    if (!trimmed) return;
+    onSendMessage(trimmed);
+    setDraft('');
   };
 
   const isOverlay = variant === 'fullscreen-overlay';
@@ -69,17 +57,12 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
       }
     >
       {/* Header */}
-      <div className="flex items-center justify-between gap-2 px-4 sm:px-5 py-2 sm:py-3 border-b border-[#CBCFCD]/15 shrink-0">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="w-1.5 h-1.5 rounded-full coral-glow-dot shrink-0" aria-hidden="true" />
-            <h2 className="font-display text-[11px] sm:text-xs font-bold uppercase tracking-wider text-[#CBCFCD]">
-              ROOM CHAT
-            </h2>
-          </div>
-          <p className="mt-0.5 text-[10px] font-light text-[#CBCFCD]/55 truncate">
-            Room activity and chat messages are saved.
-          </p>
+      <div className="flex items-center justify-between px-4 sm:px-5 py-2.5 sm:py-3.5 border-b border-[#CBCFCD]/15 shrink-0">
+        <div className="flex items-center gap-2">
+          <span className="w-1.5 h-1.5 rounded-full coral-glow-dot" aria-hidden="true" />
+          <h2 className="font-display text-[11px] sm:text-xs font-bold uppercase tracking-wider text-[#CBCFCD]">
+            ROOM CHAT
+          </h2>
         </div>
 
         {isOverlay && onClose && (
@@ -87,7 +70,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close chat"
-            className="p-1.5 rounded-full bg-[#0D0D0D]/60 hover:bg-[#0D0D0D] border border-[#CBCFCD]/20 text-[#CBCFCD] transition-colors shrink-0"
+            className="p-1.5 rounded-full bg-[#0D0D0D]/60 hover:bg-[#0D0D0D] border border-[#CBCFCD]/20 text-[#CBCFCD] transition-colors"
           >
             <X className="w-4 h-4" />
           </button>
@@ -136,32 +119,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         )}
       </div>
 
-      {/* Visible Chat Save / Load Error */}
-      {chatError && (
-        <div
-          role="alert"
-          className="mx-2.5 sm:mx-3.5 mb-2 px-3 py-2 rounded-xl bg-[#0D0D0D]/85 border border-[#F2644E]/50 flex items-center justify-between gap-2 text-[11px] text-[#F2644E] shrink-0"
-        >
-          <div className="flex items-center gap-1.5 min-w-0">
-            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-            <span className="break-words">{chatError}</span>
-          </div>
-          {onClearChatError && (
-            <button
-              type="button"
-              onClick={onClearChatError}
-              aria-label="Dismiss chat error"
-              className="p-0.5 rounded hover:bg-[#CBCFCD]/10 shrink-0 text-[#CBCFCD]/70"
-            >
-              <X className="w-3 h-3" />
-            </button>
-          )}
-        </div>
-      )}
-
       {/* Composer */}
       <form
-        onSubmit={(e) => void handleSubmit(e)}
+        onSubmit={handleSubmit}
         className="p-2.5 sm:p-3.5 border-t border-[#CBCFCD]/15 flex items-center gap-2 shrink-0"
       >
         <input
@@ -174,7 +134,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         />
         <button
           type="submit"
-          disabled={!draft.trim() || sending}
+          disabled={!draft.trim()}
           aria-label="Send message"
           className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[#0D0D0D] hover:bg-[#0D0D0D]/80 border border-[#CBCFCD]/20 flex items-center justify-center text-[#CBCFCD] transition-colors disabled:opacity-40 shrink-0"
         >
