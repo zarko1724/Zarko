@@ -29,6 +29,7 @@ export const RoomPage: React.FC<RoomPageProps> = ({
   const [isFullscreenChatOpen, setIsFullscreenChatOpen] = useState(false);
   const [showJoinSavedToast, setShowJoinSavedToast] = useState(false);
   const joinToastShownRef = useRef(false);
+  const joinToastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const isChatVisible = !isFullscreen || isFullscreenChatOpen;
 
@@ -73,16 +74,24 @@ export const RoomPage: React.FC<RoomPageProps> = ({
     }
   }, [partnerOnline, inviteDismissedOrToggled, showInvite]);
 
-  // Show automatic corner toast for ~2 seconds on joining a room
+  // Show automatic corner toast for 2 seconds on joining a room
   useEffect(() => {
     if (joinError || !roomState || joinToastShownRef.current) return;
     joinToastShownRef.current = true;
     setShowJoinSavedToast(true);
-    const timer = setTimeout(() => {
+    joinToastTimerRef.current = setTimeout(() => {
+      joinToastTimerRef.current = undefined;
       setShowJoinSavedToast(false);
-    }, 2200);
-    return () => clearTimeout(timer);
+    }, 2000);
   }, [joinError, roomState]);
+
+  useEffect(() => {
+    return () => {
+      if (joinToastTimerRef.current) {
+        clearTimeout(joinToastTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleToggleInvite = () => {
     setInviteDismissedOrToggled(true);

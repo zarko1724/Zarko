@@ -690,13 +690,7 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
 
     // 3. Ignore older updates
     const isOlderSeq = ytPlayback.seq < lastAppliedSeqRef.current;
-    const isSameSeqOlderTime =
-      ytPlayback.seq === lastAppliedSeqRef.current &&
-      ytPlayback.action !== 'init' &&
-      ytPlayback.action !== 'load' &&
-      ytPlayback.updatedAt <= lastAppliedUpdatedAtRef.current;
-
-    if (isOlderSeq || isSameSeqOlderTime) {
+    if (isOlderSeq) {
       return;
     }
 

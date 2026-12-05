@@ -46,7 +46,7 @@ interface UseWatchPartyOptions {
 }
 
 const HEARTBEAT_INTERVAL_MS = 30_000;
-const STALE_PARTICIPANT_MS = 90_000;
+const STALE_PARTICIPANT_MS = 300_000;
 
 function parseTimestampMs(raw: unknown): number | null {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
@@ -292,7 +292,9 @@ export function useWatchParty({
           leftAt: null,
           lastSeenAt: serverTimestamp(),
           lastSeen: serverTimestamp(),
-        }).catch(() => {});
+        }).catch((err) => {
+          console.error('[Zarko Studio Participant Update Error] Failed to mark online:', err);
+        });
       }
     };
     const handleOffline = () => {
@@ -304,7 +306,9 @@ export function useWatchParty({
           leftAt: serverTimestamp(),
           lastSeenAt: serverTimestamp(),
           lastSeen: serverTimestamp(),
-        }).catch(() => {});
+        }).catch((err) => {
+          console.error('[Zarko Studio Participant Update Error] Failed to mark offline:', err);
+        });
       }
     };
     window.addEventListener('online', handleOnline);
@@ -365,7 +369,9 @@ export function useWatchParty({
         leftAt: serverTimestamp(),
         lastSeenAt: serverTimestamp(),
         lastSeen: serverTimestamp(),
-      }).catch(() => {});
+      }).catch((err) => {
+        console.error('[Zarko Studio Participant Update Error] Failed to mark left:', err);
+      });
       if (useKeepaliveFetch) {
         sendKeepaliveLeaveCommit(roomId, activeUid);
       }
@@ -453,12 +459,15 @@ export function useWatchParty({
           : MAX_ROOM_PARTICIPANTS;
 
       let existingSelfDoc = false;
+      let existingSelfData: Record<string, unknown> | null = null;
       try {
         const selfSnap = await getDoc(participantDocRef);
         if (cancelled) return;
         existingSelfDoc = selfSnap.exists();
+        existingSelfData = existingSelfDoc ? (selfSnap.data() as Record<string, unknown>) : null;
       } catch (err) {
-        console.error('[Zarko Studio Participant Error] Failed self check:', err);
+        const code = (err as { code?: string } | null)?.code;
+        console.error('[Zarko Studio Participant Error] Failed self check:', { code, err });
       }
 
       const knownActiveCount =
@@ -512,22 +521,35 @@ export function useWatchParty({
 
       const writeSelfParticipant = async (isRejoin: boolean) => {
         if (isRejoin) {
+          const preservedClientId =
+            typeof existingSelfData?.clientId === 'string' && existingSelfData.clientId
+              ? existingSelfData.clientId
+              : activeUid;
+          const preservedUserId =
+            typeof existingSelfData?.userId === 'string' && existingSelfData.userId
+              ? existingSelfData.userId
+              : activeUid;
           // Preserve original joinedAt, update lastJoinedAt, reset leftAt, increment joinCount
-          await updateDoc(participantDocRef, {
-            clientId: activeUid,
-            userId: activeUid,
-            name: cleanName,
-            role,
-            isHost: amHost,
-            lastJoinedAt: serverTimestamp(),
-            lastSeenAt: serverTimestamp(),
-            lastSeen: serverTimestamp(),
-            leftAt: null,
-            isOnline: true,
-            joinCount: increment(1),
-            fileInfo: localFileInfoRef.current,
-            adPlaying: false,
-          });
+          await setDoc(
+            participantDocRef,
+            {
+              id: activeUid,
+              clientId: preservedClientId,
+              userId: preservedUserId,
+              name: cleanName,
+              role,
+              isHost: amHost,
+              lastJoinedAt: serverTimestamp(),
+              lastSeenAt: serverTimestamp(),
+              lastSeen: serverTimestamp(),
+              leftAt: null,
+              isOnline: true,
+              joinCount: increment(1),
+              fileInfo: localFileInfoRef.current,
+              adPlaying: false,
+            },
+            { merge: true }
+          );
         } else {
           await setDoc(participantDocRef, {
             id: activeUid,
@@ -549,12 +571,18 @@ export function useWatchParty({
         }
       };
 
-      // Step 1: Write rooms/{roomId}/participants/{uid} and AWAIT completion BEFORE starting onSnapshot listeners
+      // Step 1: Write rooms/{roomId}/participants/{uid} via setDoc and AWAIT completion
       try {
         await writeSelfParticipant(existingSelfDoc);
         joinedSuccessfullyRef.current = true;
       } catch (err) {
-        console.error('[Zarko Studio Participant Error] Failed to save participant join:', err);
+        const code = (err as { code?: string } | null)?.code;
+        console.error('[Zarko Studio Participant Write Error] Failed to save participant join:', {
+          code,
+          roomId,
+          uid: activeUid,
+          err,
+        });
         if (!cancelled) {
           setJoinError(formatFirebaseError(err, 'Unable to join this room.'));
         }
@@ -566,20 +594,55 @@ export function useWatchParty({
         return;
       }
 
-      // Update room document counts and lastActivityAt when someone enters
-      const nextTotalEstimate = existingSelfDoc
+      // Step 2: AFTER participant write succeeds, compute true counts and AWAIT room update BEFORE starting onSnapshot listeners
+      let resolvedTotalCount = existingSelfDoc
         ? Math.max(knownTotalCount, 1)
         : knownTotalCount + 1;
-      const nextActiveEstimate = Math.min(maxParticipants, knownActiveCount + 1);
-      lastRoomTotalCountRef.current = nextTotalEstimate;
-      lastRoomActiveCountRef.current = nextActiveEstimate;
-      updateDoc(roomDocRef, {
-        participantCount: nextTotalEstimate,
-        activeParticipantCount: nextActiveEstimate,
-        lastActivityAt: serverTimestamp(),
-      }).catch((err) => {
-        console.error('[Zarko Studio Room Error] Failed to update room participant count:', err);
-      });
+      let resolvedActiveCount = Math.max(1, Math.min(maxParticipants, knownActiveCount + 1));
+
+      try {
+        const pSnap = await getDocs(collection(db, 'rooms', roomId, 'participants'));
+        if (cancelled) {
+          markParticipantLeftBestEffort(true);
+          return;
+        }
+        resolvedTotalCount = Math.max(1, pSnap.size);
+        resolvedActiveCount = Math.max(1, countActiveParticipants(pSnap.docs));
+      } catch (err) {
+        const code = (err as { code?: string } | null)?.code;
+        console.error('[Zarko Studio Participants Read Error] Could not recount participants:', {
+          code,
+          roomId,
+          err,
+        });
+      }
+
+      lastRoomTotalCountRef.current = resolvedTotalCount;
+      lastRoomActiveCountRef.current = resolvedActiveCount;
+
+      try {
+        await updateDoc(roomDocRef, {
+          participantCount: resolvedTotalCount,
+          activeParticipantCount: resolvedActiveCount,
+          lastActivityAt: serverTimestamp(),
+        });
+      } catch (err) {
+        const code = (err as { code?: string } | null)?.code;
+        console.error('[Zarko Studio Room Update Error] Failed to update room counts on join:', {
+          code,
+          roomId,
+          uid: activeUid,
+          err,
+        });
+        if (code === 'permission-denied' && !cancelled) {
+          setNotice('Firestore permission denied while updating room participant count.');
+        }
+      }
+
+      if (cancelled) {
+        markParticipantLeftBestEffort(true);
+        return;
+      }
 
       setConnectionStatus('connected');
 
@@ -596,7 +659,8 @@ export function useWatchParty({
             }
           })
           .catch((err) => {
-            console.error('[Zarko Studio Heartbeat Error]', err);
+            const code = (err as { code?: string } | null)?.code;
+            console.error('[Zarko Studio Heartbeat Error]', { code, err });
             if (!cancelled) {
               setConnectionStatus('reconnecting');
             }
@@ -631,14 +695,19 @@ export function useWatchParty({
           const promoted = activeParticipants[0];
           nextHostId = promoted.id;
           if (promoted.id === activeUid) {
-            updateDoc(roomDocRef, { hostId: activeUid }).catch(() => {});
-            updateDoc(participantDocRef, { role: 'host', isHost: true }).catch(() => {});
+            updateDoc(roomDocRef, { hostId: activeUid }).catch((err) => {
+              console.error('[Zarko Studio Host Promote Error] Failed to update room hostId:', err);
+            });
+            updateDoc(participantDocRef, { role: 'host', isHost: true }).catch((err) => {
+              console.error('[Zarko Studio Host Promote Error] Failed to update participant role:', err);
+            });
           }
         }
 
         if (
           isCommittedSnapshot &&
           joinedSuccessfullyRef.current &&
+          activeParticipants.length > 0 &&
           nextHostId === activeUid &&
           (rawList.length !== lastRoomTotalCountRef.current ||
             activeParticipants.length !== lastRoomActiveCountRef.current)
@@ -648,7 +717,9 @@ export function useWatchParty({
           updateDoc(roomDocRef, {
             participantCount: rawList.length,
             activeParticipantCount: activeParticipants.length,
-          }).catch(() => {});
+          }).catch((err) => {
+            console.error('[Zarko Studio Room Count Sync Error]', err);
+          });
         }
 
         const normalizedParticipants = activeParticipants.map((p) => ({
@@ -766,12 +837,8 @@ export function useWatchParty({
                 Boolean(nextPlayback.updateId) &&
                 seenUpdateIdsRef.current.has(nextPlayback.updateId);
               const isOlderSeq = nextPlayback.seq < lastAppliedSeqRef.current;
-              const isSameSeqOlderTime =
-                nextPlayback.seq === lastAppliedSeqRef.current &&
-                nextPlayback.action !== 'init' &&
-                nextPlayback.updatedAt <= lastAppliedUpdatedAtRef.current;
 
-              if (!alreadyApplied && !isOlderSeq && !isSameSeqOlderTime) {
+              if (!alreadyApplied && !isOlderSeq) {
                 seenUpdateIdsRef.current.add(nextPlayback.updateId);
                 lastAppliedSeqRef.current = nextPlayback.seq;
                 lastAppliedUpdatedAtRef.current = nextPlayback.updatedAt;
@@ -811,12 +878,8 @@ export function useWatchParty({
                 Boolean(nextYtPlayback.updateId) &&
                 seenYtUpdateIdsRef.current.has(nextYtPlayback.updateId);
               const isOlderYtSeq = nextYtPlayback.seq < lastAppliedYtSeqRef.current;
-              const isSameYtSeqOlderTime =
-                nextYtPlayback.seq === lastAppliedYtSeqRef.current &&
-                nextYtPlayback.action !== 'init' &&
-                nextYtPlayback.updatedAt <= lastAppliedYtUpdatedAtRef.current;
 
-              if (!alreadyAppliedYt && !isOlderYtSeq && !isSameYtSeqOlderTime) {
+              if (!alreadyAppliedYt && !isOlderYtSeq) {
                 seenYtUpdateIdsRef.current.add(nextYtPlayback.updateId);
                 lastAppliedYtSeqRef.current = nextYtPlayback.seq;
                 lastAppliedYtUpdatedAtRef.current = nextYtPlayback.updatedAt;
@@ -869,54 +932,53 @@ export function useWatchParty({
         unsubscribers.push(unsubRoom);
       };
 
-      // 2B. Participants listener
+      // 2B. Participants listener (read entire sub-collection without Firestore orderBy so no doc is ever omitted)
       const attachParticipantsListener = (attempt = 0) => {
         if (cancelled || cleanedUpRef.current) return;
-        const participantsQuery = query(
-          collection(db, 'rooms', roomId, 'participants'),
-          orderBy('joinedAt', 'asc')
-        );
+        const participantsRef = collection(db, 'rooms', roomId, 'participants');
         const unsubParticipants = onSnapshot(
-          participantsQuery,
+          participantsRef,
           (snap) => {
             setConnectionStatus(navigator.onLine ? 'connected' : 'reconnecting');
-            const rawList: Participant[] = snap.docs.map((d) => {
-              const raw = d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
-              const joinedAtMs = parseTimestampMs(raw.joinedAt) ?? Date.now();
-              const lastJoinedAtMs = parseTimestampMs(raw.lastJoinedAt) ?? joinedAtMs;
-              const lastSeenAtMs =
-                parseTimestampMs(raw.lastSeenAt) ??
-                parseTimestampMs(raw.lastSeen) ??
-                (d.id === activeUid ? Date.now() + serverClockOffsetRef.current : undefined);
-              const leftAtMs = parseTimestampMs(raw.leftAt);
-              const parsedRole: ParticipantRole =
-                raw.role === 'host' || raw.isHost ? 'host' : 'guest';
+            const rawList: Participant[] = snap.docs
+              .map((d) => {
+                const raw = d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
+                const joinedAtMs = parseTimestampMs(raw.joinedAt) ?? Date.now();
+                const lastJoinedAtMs = parseTimestampMs(raw.lastJoinedAt) ?? joinedAtMs;
+                const lastSeenAtMs =
+                  parseTimestampMs(raw.lastSeenAt) ??
+                  parseTimestampMs(raw.lastSeen) ??
+                  (d.id === activeUid ? Date.now() + serverClockOffsetRef.current : undefined);
+                const leftAtMs = parseTimestampMs(raw.leftAt);
+                const parsedRole: ParticipantRole =
+                  raw.role === 'host' || raw.isHost ? 'host' : 'guest';
 
-              return {
-                id: d.id,
-                clientId: typeof raw.clientId === 'string' ? raw.clientId : d.id,
-                name: typeof raw.name === 'string' ? raw.name : 'Guest',
-                role: parsedRole,
-                isHost: parsedRole === 'host',
-                joinedAt: joinedAtMs,
-                lastJoinedAt: lastJoinedAtMs,
-                lastSeenAt: lastSeenAtMs,
-                lastSeen: lastSeenAtMs,
-                leftAt: leftAtMs,
-                isOnline: raw.isOnline !== false,
-                joinCount:
-                  typeof raw.joinCount === 'number' && Number.isFinite(raw.joinCount)
-                    ? raw.joinCount
-                    : 1,
-                fileInfo: parseFileInfo(raw.fileInfo),
-                adPlaying: Boolean(raw.adPlaying),
-              };
-            });
+                return {
+                  id: d.id,
+                  clientId: typeof raw.clientId === 'string' ? raw.clientId : d.id,
+                  name: typeof raw.name === 'string' ? raw.name : 'Guest',
+                  role: parsedRole,
+                  isHost: parsedRole === 'host',
+                  joinedAt: joinedAtMs,
+                  lastJoinedAt: lastJoinedAtMs,
+                  lastSeenAt: lastSeenAtMs,
+                  lastSeen: lastSeenAtMs,
+                  leftAt: leftAtMs,
+                  isOnline: raw.isOnline !== false,
+                  joinCount:
+                    typeof raw.joinCount === 'number' && Number.isFinite(raw.joinCount)
+                      ? raw.joinCount
+                      : 1,
+                  fileInfo: parseFileInfo(raw.fileInfo),
+                  adPlaying: Boolean(raw.adPlaying),
+                };
+              })
+              .sort((a, b) => a.joinedAt - b.joinedAt || a.id.localeCompare(b.id));
             reconcileParticipants(rawList, !snap.metadata.hasPendingWrites);
           },
           (err) => {
             const code = (err as { code?: string } | null)?.code;
-            console.error('[Zarko Studio Participants Snapshot Error]', { code, err });
+            console.error('[Zarko Studio Participants Snapshot Error]', { code, roomId, err });
             setConnectionStatus('reconnecting');
             if (code === 'permission-denied') {
               ensureSelfParticipantThenRetry('participants', attempt, attachParticipantsListener);
@@ -1041,8 +1103,8 @@ export function useWatchParty({
           lastSeenAt: serverTimestamp(),
           lastSeen: serverTimestamp(),
         });
-      } catch {
-        // best-effort status update
+      } catch (err) {
+        console.error('[Zarko Studio Participant Update Error] Failed to update adPlaying:', err);
       }
     },
     [roomId]
@@ -1068,12 +1130,16 @@ export function useWatchParty({
         updateDoc(doc(db, 'rooms', roomId, 'participants', uid), {
           fileInfo: null,
           adPlaying: false,
-        }).catch(() => {});
+        }).catch((err) => {
+          console.error('[Zarko Studio Participant Update Error] Failed to clear fileInfo:', err);
+        });
       } else if (nextMode === 'file' && localAdPlayingRef.current) {
         localAdPlayingRef.current = false;
         updateDoc(doc(db, 'rooms', roomId, 'participants', uid), {
           adPlaying: false,
-        }).catch(() => {});
+        }).catch((err) => {
+          console.error('[Zarko Studio Participant Update Error] Failed to clear adPlaying:', err);
+        });
       }
 
       try {
@@ -1248,7 +1314,9 @@ export function useWatchParty({
         });
         updateDoc(doc(db, 'rooms', roomId), {
           lastActivityAt: serverTimestamp(),
-        }).catch(() => {});
+        }).catch((err) => {
+          console.error('[Zarko Studio Room Update Error] Failed to update lastActivityAt:', err);
+        });
         return true;
       } catch (err) {
         console.error('[Zarko Studio Chat Error] Failed to save chat message:', err);

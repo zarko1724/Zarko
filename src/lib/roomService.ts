@@ -151,45 +151,51 @@ export async function createFirestoreRoom(
     roomId = randomRoomCode(6);
   }
 
-  await setDoc(doc(db, 'rooms', roomId), {
-    hostName: cleanHostName,
-    hostId,
-    hostUid: user?.uid || null,
-    createdAt: serverTimestamp(),
-    lastActivityAt: serverTimestamp(),
-    closedAt: null,
-    isActive: true,
-    participantCount: 0,
-    activeParticipantCount: 0,
-    status: 'active',
-    endedAt: null,
-    active: true,
-    maxParticipants: MAX_ROOM_PARTICIPANTS,
-    mode: 'file',
-    playback: {
-      action: 'init',
-      currentTime: 0,
-      isPlaying: false,
-      playbackRate: 1,
-      updatedBy: hostId,
-      updatedByName: cleanHostName,
-      updateId: 'init',
-      updatedAt: serverTimestamp(),
-      seq: 0,
-    },
-    ytPlayback: {
-      action: 'init',
-      videoId: '',
-      currentTime: 0,
-      isPlaying: false,
-      playbackRate: 1,
-      updatedBy: hostId,
-      updatedByName: cleanHostName,
-      updateId: 'init',
-      updatedAt: serverTimestamp(),
-      seq: 0,
-    },
-  });
+  try {
+    await setDoc(doc(db, 'rooms', roomId), {
+      hostName: cleanHostName,
+      hostId,
+      hostUid: user?.uid || null,
+      createdAt: serverTimestamp(),
+      lastActivityAt: serverTimestamp(),
+      closedAt: null,
+      isActive: true,
+      participantCount: 0,
+      activeParticipantCount: 0,
+      status: 'active',
+      endedAt: null,
+      active: true,
+      maxParticipants: MAX_ROOM_PARTICIPANTS,
+      mode: 'file',
+      playback: {
+        action: 'init',
+        currentTime: 0,
+        isPlaying: false,
+        playbackRate: 1,
+        updatedBy: hostId,
+        updatedByName: cleanHostName,
+        updateId: 'init',
+        updatedAt: serverTimestamp(),
+        seq: 0,
+      },
+      ytPlayback: {
+        action: 'init',
+        videoId: '',
+        currentTime: 0,
+        isPlaying: false,
+        playbackRate: 1,
+        updatedBy: hostId,
+        updatedByName: cleanHostName,
+        updateId: 'init',
+        updatedAt: serverTimestamp(),
+        seq: 0,
+      },
+    });
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code;
+    console.error('[Zarko Studio Room Create Error]', { code, roomId, hostId, err });
+    throw err;
+  }
 
   return { roomId, hostId };
 }
@@ -218,8 +224,19 @@ export async function checkRoomExists(
       maxParticipants: MAX_ROOM_PARTICIPANTS,
     };
   }
-  await ensureSignedIn();
-  const snap = await getDoc(doc(db, 'rooms', trimmed));
+  const authUser = await ensureSignedIn();
+  if (!authUser) {
+    console.error('[Zarko Studio Auth Error] Cannot verify room without authentication.');
+    throw new Error('Authentication failed. Please refresh and try again.');
+  }
+  let snap;
+  try {
+    snap = await getDoc(doc(db, 'rooms', trimmed));
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code;
+    console.error('[Zarko Studio Room Check Error]', { code, roomId: trimmed, err });
+    throw err;
+  }
   if (!snap.exists()) {
     return {
       exists: false,

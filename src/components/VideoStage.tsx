@@ -339,15 +339,42 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     }, APPLYING_REMOTE_RESET_MS);
   }, []);
 
-  // Pause locally if partner disconnects/unreadies (purely local safety, never writes to Firestore)
+  // Pause locally if partner disconnects/unreadies; resume to room playback state once both become ready
   useEffect(() => {
-    if (!bothReady && localReady) {
-      const video = videoRef.current;
-      if (video && !video.paused) {
+    const video = videoRef.current;
+    if (!video || !localReady) return;
+
+    if (!bothReady) {
+      if (!video.paused) {
         scheduleApplyingRemoteReset();
         video.pause();
         setLocalIsPlaying(false);
       }
+      return;
+    }
+
+    const pb = playbackRef.current;
+    if (pb && pb.isPlaying && video.paused) {
+      scheduleApplyingRemoteReset();
+      const delayMs = Date.now() - pb.updatedAt;
+      const comp = delayMs > 0 && delayMs < 2000 ? delayMs / 1000 : 0;
+      const target = clampVideoTime(pb.currentTime + comp, video);
+      video.playbackRate = pb.playbackRate;
+      setLocalRate(pb.playbackRate);
+      if (Math.abs((video.currentTime || 0) - target) > 0.5) {
+        video.currentTime = target;
+        setCurrentTime(target);
+      }
+      video
+        .play()
+        .then(() => {
+          setLocalIsPlaying(true);
+          setAutoplayBlocked(false);
+        })
+        .catch(() => {
+          setLocalIsPlaying(false);
+          setAutoplayBlocked(true);
+        });
     }
   }, [bothReady, localReady, scheduleApplyingRemoteReset]);
 
@@ -375,12 +402,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
     // 3. Ignore older updates
     const isOlderSeq = playback.seq < lastAppliedSeqRef.current;
-    const isSameSeqOlderTime =
-      playback.seq === lastAppliedSeqRef.current &&
-      playback.action !== 'init' &&
-      playback.updatedAt <= lastAppliedUpdatedAtRef.current;
-
-    if (isOlderSeq || isSameSeqOlderTime) {
+    if (isOlderSeq) {
       return;
     }
 
@@ -429,7 +451,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
         setCurrentTime(targetTime);
       }
     } else if (playback.action === 'seek') {
-      // Set currentTime only if noticeably different and preserve current play/pause state
+      // Set currentTime only if noticeably different and align play/pause state
       const targetTime = clampVideoTime(playback.currentTime, video);
       const drift = Math.abs((video.currentTime || 0) - targetTime);
       video.playbackRate = playback.playbackRate;
@@ -437,6 +459,21 @@ export const VideoStage: React.FC<VideoStageProps> = ({
       if (drift > 0.3) {
         video.currentTime = targetTime;
         setCurrentTime(targetTime);
+      }
+      if (playback.isPlaying && bothReadyRef.current && video.paused) {
+        video
+          .play()
+          .then(() => {
+            setLocalIsPlaying(true);
+            setAutoplayBlocked(false);
+          })
+          .catch(() => {
+            setLocalIsPlaying(false);
+            setAutoplayBlocked(true);
+          });
+      } else if (!playback.isPlaying && !video.paused) {
+        video.pause();
+        setLocalIsPlaying(false);
       }
     } else if (playback.action === 'rate') {
       video.playbackRate = playback.playbackRate;
