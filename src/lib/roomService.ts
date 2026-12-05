@@ -6,8 +6,9 @@ import {
   serverTimestamp,
   setDoc,
   Timestamp,
+  writeBatch,
 } from 'firebase/firestore';
-import { db } from './firebase';
+import { db, ensureSignedIn } from './firebase';
 
 const ROOM_CODE_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 const ROOM_ID_REGEX = /^[a-zA-Z0-9_-]{3,32}$/;
@@ -138,8 +139,9 @@ export function countActiveParticipants(
 export async function createFirestoreRoom(
   displayName: string
 ): Promise<{ roomId: string; hostId: string }> {
+  const user = await ensureSignedIn();
   const cleanHostName = displayName.trim().replace(/\s+/g, ' ').slice(0, 32) || 'Host';
-  const hostId = generateParticipantId();
+  const hostId = user?.uid || generateParticipantId();
 
   // Generate a unique 6-character room ID
   let roomId = randomRoomCode(6);
@@ -149,41 +151,51 @@ export async function createFirestoreRoom(
     roomId = randomRoomCode(6);
   }
 
-  await setDoc(doc(db, 'rooms', roomId), {
-    hostName: cleanHostName,
-    hostId,
-    createdAt: serverTimestamp(),
-    lastActivityAt: serverTimestamp(),
-    participantCount: 0,
-    status: 'active',
-    endedAt: null,
-    active: true,
-    maxParticipants: MAX_ROOM_PARTICIPANTS,
-    mode: 'file',
-    playback: {
-      action: 'init',
-      currentTime: 0,
-      isPlaying: false,
-      playbackRate: 1,
-      updatedBy: hostId,
-      updatedByName: cleanHostName,
-      updateId: 'init',
-      updatedAt: serverTimestamp(),
-      seq: 0,
-    },
-    ytPlayback: {
-      action: 'init',
-      videoId: '',
-      currentTime: 0,
-      isPlaying: false,
-      playbackRate: 1,
-      updatedBy: hostId,
-      updatedByName: cleanHostName,
-      updateId: 'init',
-      updatedAt: serverTimestamp(),
-      seq: 0,
-    },
-  });
+  try {
+    await setDoc(doc(db, 'rooms', roomId), {
+      hostName: cleanHostName,
+      hostId,
+      hostUid: user?.uid || null,
+      createdAt: serverTimestamp(),
+      lastActivityAt: serverTimestamp(),
+      closedAt: null,
+      isActive: true,
+      participantCount: 0,
+      activeParticipantCount: 0,
+      status: 'active',
+      endedAt: null,
+      active: true,
+      maxParticipants: MAX_ROOM_PARTICIPANTS,
+      mode: 'file',
+      playback: {
+        action: 'init',
+        currentTime: 0,
+        isPlaying: false,
+        playbackRate: 1,
+        updatedBy: hostId,
+        updatedByName: cleanHostName,
+        updateId: 'init',
+        updatedAt: serverTimestamp(),
+        seq: 0,
+      },
+      ytPlayback: {
+        action: 'init',
+        videoId: '',
+        currentTime: 0,
+        isPlaying: false,
+        playbackRate: 1,
+        updatedBy: hostId,
+        updatedByName: cleanHostName,
+        updateId: 'init',
+        updatedAt: serverTimestamp(),
+        seq: 0,
+      },
+    });
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code;
+    console.error('[Zarko Studio Room Create Error]', { code, roomId, hostId, err });
+    throw err;
+  }
 
   return { roomId, hostId };
 }
@@ -195,6 +207,7 @@ export async function checkRoomExists(
   exists: boolean;
   active: boolean;
   ended: boolean;
+  closed: boolean;
   isFull: boolean;
   maxParticipants: number;
   hostId?: string;
@@ -206,23 +219,38 @@ export async function checkRoomExists(
       exists: false,
       active: false,
       ended: false,
+      closed: false,
       isFull: false,
       maxParticipants: MAX_ROOM_PARTICIPANTS,
     };
   }
-  const snap = await getDoc(doc(db, 'rooms', trimmed));
+  const authUser = await ensureSignedIn();
+  if (!authUser) {
+    console.error('[Zarko Studio Auth Error] Cannot verify room without authentication.');
+    throw new Error('Authentication failed. Please refresh and try again.');
+  }
+  let snap;
+  try {
+    snap = await getDoc(doc(db, 'rooms', trimmed));
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code;
+    console.error('[Zarko Studio Room Check Error]', { code, roomId: trimmed, err });
+    throw err;
+  }
   if (!snap.exists()) {
     return {
       exists: false,
       active: false,
       ended: false,
+      closed: false,
       isFull: false,
       maxParticipants: MAX_ROOM_PARTICIPANTS,
     };
   }
   const data = snap.data();
-  const ended = data.status === 'ended' || data.active === false;
-  const active = !ended;
+  // Rooms without isActive are treated as active; only isActive === false means closed
+  const closed = data.isActive === false;
+  const active = !closed;
   const maxParticipants =
     typeof data.maxParticipants === 'number' && data.maxParticipants > 0
       ? data.maxParticipants
@@ -230,22 +258,77 @@ export async function checkRoomExists(
 
   let isFull = false;
   if (active) {
-    try {
-      const participantsSnap = await getDocs(collection(db, 'rooms', trimmed, 'participants'));
-      const activeCount = countActiveParticipants(participantsSnap.docs, excludeClientId);
-      isFull = activeCount >= maxParticipants;
-    } catch {
-      isFull = false;
+    const activeCount =
+      typeof data.activeParticipantCount === 'number' &&
+      Number.isFinite(data.activeParticipantCount)
+        ? data.activeParticipantCount
+        : 0;
+    if (activeCount >= maxParticipants) {
+      isFull = true;
+      const uidToCheck = excludeClientId || authUser.uid;
+      if (uidToCheck) {
+        try {
+          const selfSnap = await getDoc(doc(db, 'rooms', trimmed, 'participants', uidToCheck));
+          if (selfSnap.exists() && selfSnap.data()?.isOnline !== false) {
+            isFull = false;
+          }
+        } catch {
+          // If unreadable, keep capacity check result
+        }
+      }
     }
   }
 
   return {
     exists: true,
     active,
-    ended,
+    ended: closed,
+    closed,
     isFull,
     maxParticipants,
     hostId: typeof data.hostId === 'string' ? data.hostId : undefined,
     hostName: typeof data.hostName === 'string' ? data.hostName : undefined,
   };
+}
+
+export async function closeRoomByOwner(roomId: string): Promise<void> {
+  const participantsSnap = await getDocs(collection(db, 'rooms', roomId, 'participants'));
+  const roomRef = doc(db, 'rooms', roomId);
+  const participantsToMarkLeft = participantsSnap.docs.filter((d) => {
+    const data = d.data();
+    return data.isOnline !== false || data.leftAt == null;
+  });
+
+  const chunkSize = 400;
+  for (let i = 0; i < Math.max(1, participantsToMarkLeft.length); i += chunkSize) {
+    const batch = writeBatch(db);
+    if (i === 0) {
+      batch.update(roomRef, {
+        isActive: false,
+        closedAt: serverTimestamp(),
+        active: false,
+        status: 'ended',
+        endedAt: serverTimestamp(),
+        activeParticipantCount: 0,
+        lastActivityAt: serverTimestamp(),
+      });
+    }
+    const chunk = participantsToMarkLeft.slice(i, i + chunkSize);
+    for (const pDoc of chunk) {
+      batch.update(pDoc.ref, {
+        isOnline: false,
+        leftAt: serverTimestamp(),
+        lastSeenAt: serverTimestamp(),
+        lastSeen: serverTimestamp(),
+        adPlaying: false,
+      });
+    }
+    await batch.commit();
+  }
+}
+
+export async function closeAllActiveRoomsByOwner(roomIds: string[]): Promise<void> {
+  for (const roomId of roomIds) {
+    await closeRoomByOwner(roomId);
+  }
 }

@@ -2,79 +2,166 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner() {
+      return isSignedIn()
+        && request.auth.token.email == 'nexthorizon360@gmail.com';
+    }
+
     function roomExists(roomId) {
       return exists(/databases/$(database)/documents/rooms/$(roomId));
     }
 
-    match /rooms/{roomId} {
-      // Allow reading a specific room by ID, but block listing all rooms at once
-      allow get: if true;
-      allow list: if false;
+    function roomIsOpen(roomId) {
+      let roomData = get(/databases/$(database)/documents/rooms/$(roomId)).data;
+      return !('isActive' in roomData) || roomData.isActive != false;
+    }
 
-      // Allow creating a room with valid initial metadata (no sensitive user data)
-      allow create: if request.resource.data.hostName is string
+    function isInRoom(roomId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/rooms/$(roomId)/participants/$(request.auth.uid));
+    }
+
+    function isClosingRoom() {
+      return ('isActive' in request.resource.data && request.resource.data.isActive == false)
+        || ('closedAt' in request.resource.data && request.resource.data.closedAt != null);
+    }
+
+    function preservesCloseFields() {
+      return (
+        (!('isActive' in resource.data) && !('isActive' in request.resource.data))
+        || (('isActive' in resource.data) && request.resource.data.isActive == resource.data.isActive)
+      ) && (
+        (!('closedAt' in resource.data) && !('closedAt' in request.resource.data))
+        || (('closedAt' in resource.data) && request.resource.data.closedAt == resource.data.closedAt)
+      );
+    }
+
+    match /rooms/{roomId} {
+      // Owner can list all rooms; any signed-in user can read a room document
+      allow list: if isOwner();
+      allow get: if isSignedIn();
+
+      // Any signed-in user can create an active room with valid metadata
+      allow create: if isSignedIn()
+        && request.resource.data.hostName is string
         && request.resource.data.hostName.size() > 0
         && request.resource.data.hostName.size() <= 32
         && request.resource.data.hostId is string
         && request.resource.data.hostId.size() > 0
         && request.resource.data.status == 'active'
+        && (!('isActive' in request.resource.data) || request.resource.data.isActive == true)
+        && (!('closedAt' in request.resource.data) || request.resource.data.closedAt == null)
         && request.resource.data.createdAt == request.time;
 
-      // Allow updating room playback, mode, counts, activity, or ending status
-      allow update: if resource != null
-        && request.resource.data.createdAt == resource.data.createdAt
-        && request.resource.data.hostId is string;
+      // 1) Owner can close rooms or update any field
+      // 2) Any signed-in user joining/leaving an active room may update ONLY activeParticipantCount and lastActivityAt
+      // 3) In-room participants may sync playback, watch mode, hostId, or participantCount on an open room (never closing fields)
+      allow update: if isOwner()
+        || (
+          isSignedIn()
+          && resource != null
+          && (!('isActive' in resource.data) || resource.data.isActive != false)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'activeParticipantCount',
+            'lastActivityAt'
+          ])
+          && (!('activeParticipantCount' in request.resource.data)
+            || (request.resource.data.activeParticipantCount is int
+              && request.resource.data.activeParticipantCount >= 0))
+        )
+        || (
+          isInRoom(roomId)
+          && resource != null
+          && (!('isActive' in resource.data) || resource.data.isActive != false)
+          && !isClosingRoom()
+          && preservesCloseFields()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'playback',
+            'ytPlayback',
+            'mode',
+            'modeUpdatedBy',
+            'modeUpdatedByName',
+            'hostId',
+            'participantCount',
+            'activeParticipantCount',
+            'lastActivityAt'
+          ])
+        );
 
-      // Never delete rooms from the client
+      // Keep room records saved permanently even after closing
       allow delete: if false;
 
-      // Participants sub-collection (document ID must equal clientId)
+      // Participants sub-collection (document ID matches request.auth.uid)
       match /participants/{participantId} {
-        allow read: if roomExists(roomId);
+        // Owner can read all; users can read their own participant doc or participants of rooms they are in
+        allow read: if isOwner()
+          || (isSignedIn() && participantId == request.auth.uid)
+          || isInRoom(roomId);
 
-        allow create: if roomExists(roomId)
-          && request.resource.data.clientId == participantId
+        // Any signed-in user can create only their own participant doc for an existing active room
+        allow create: if isSignedIn()
+          && roomExists(roomId)
+          && roomIsOpen(roomId)
+          && participantId == request.auth.uid
+          && (!('userId' in request.resource.data) || request.resource.data.userId == request.auth.uid)
+          && (!('clientId' in request.resource.data) || request.resource.data.clientId == participantId)
           && request.resource.data.name is string
           && request.resource.data.name.size() > 0
           && request.resource.data.name.size() <= 32
           && request.resource.data.role in ['host', 'guest']
           && request.resource.data.isOnline is bool
-          && request.resource.data.joinCount is int
-          && request.resource.data.joinCount >= 1
-          && request.resource.data.joinedAt == request.time;
+          && request.resource.data.joinedAt == request.time
+          && (!('leftAt' in request.resource.data) || request.resource.data.leftAt == null);
 
-        // Only allow updating the matching clientId participant doc; preserve original joinedAt
-        allow update: if roomExists(roomId)
+        // Owner can mark participants left when closing a room;
+        // signed-in users can update only their own participant doc
+        allow update: if (
+          isOwner()
+          && roomExists(roomId)
           && resource != null
-          && participantId == resource.data.clientId
-          && request.resource.data.clientId == resource.data.clientId
-          && request.resource.data.joinedAt == resource.data.joinedAt
+          && (!('joinedAt' in resource.data) || request.resource.data.joinedAt == resource.data.joinedAt)
+        ) || (
+          isSignedIn()
+          && roomExists(roomId)
+          && resource != null
+          && participantId == request.auth.uid
+          && (roomIsOpen(roomId) || request.resource.data.isOnline == false)
+          && (!('clientId' in resource.data) || !('clientId' in request.resource.data) || request.resource.data.clientId == resource.data.clientId)
+          && (!('userId' in resource.data) || !('userId' in request.resource.data) || request.resource.data.userId == resource.data.userId)
+          && (!('joinedAt' in resource.data) || request.resource.data.joinedAt == resource.data.joinedAt)
           && request.resource.data.name is string
           && request.resource.data.name.size() > 0
           && request.resource.data.name.size() <= 32
           && request.resource.data.role in ['host', 'guest']
-          && request.resource.data.isOnline is bool;
+          && request.resource.data.isOnline is bool
+        );
 
-        // Nobody can delete participants from the client
+        // Nobody can delete participants
         allow delete: if false;
       }
 
       // Messages sub-collection (permanent chat history)
       match /messages/{messageId} {
-        allow read: if roomExists(roomId);
+        // Owner can read all; participants can read messages of rooms they are in
+        allow read: if isOwner() || isInRoom(roomId);
 
-        allow create: if roomExists(roomId)
+        // Participants can create messages only in open rooms they are in
+        allow create: if isInRoom(roomId)
+          && roomIsOpen(roomId)
           && request.resource.data.text is string
           && request.resource.data.text.size() > 0
           && request.resource.data.text.size() <= 1000
           && request.resource.data.senderName is string
           && request.resource.data.senderName.size() > 0
           && request.resource.data.senderName.size() <= 32
-          && request.resource.data.senderClientId is string
-          && request.resource.data.senderClientId.size() > 0
+          && request.resource.data.senderId == request.auth.uid
           && request.resource.data.createdAt == request.time;
 
-        // Messages are permanent and cannot be modified or deleted from the client
+        // Nobody can edit or delete messages
         allow update, delete: if false;
       }
     }

@@ -43,10 +43,12 @@ interface VideoStageProps {
   playback: PlaybackState | null;
   messages: ChatMessage[];
   unreadCount: number;
+  chatError?: string | null;
   isFullscreenChatOpen: boolean;
   onFullscreenChange: (isFs: boolean) => void;
   onToggleFullscreenChat: () => void;
-  onSendMessage: (text: string) => void;
+  onSendMessage: (text: string) => Promise<boolean> | void;
+  onClearChatError?: () => void;
   onReportLocalFile: (info: ParticipantFileInfo | null) => Promise<void>;
   onEmitPlaybackAction: (
     action: PlaybackAction,
@@ -141,10 +143,12 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   playback,
   messages,
   unreadCount,
+  chatError,
   isFullscreenChatOpen,
   onFullscreenChange,
   onToggleFullscreenChat,
   onSendMessage,
+  onClearChatError,
   onReportLocalFile,
   onEmitPlaybackAction,
   onDismissToast,
@@ -335,15 +339,42 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     }, APPLYING_REMOTE_RESET_MS);
   }, []);
 
-  // Pause locally if partner disconnects/unreadies (purely local safety, never writes to Firestore)
+  // Pause locally if partner disconnects/unreadies; resume to room playback state once both become ready
   useEffect(() => {
-    if (!bothReady && localReady) {
-      const video = videoRef.current;
-      if (video && !video.paused) {
+    const video = videoRef.current;
+    if (!video || !localReady) return;
+
+    if (!bothReady) {
+      if (!video.paused) {
         scheduleApplyingRemoteReset();
         video.pause();
         setLocalIsPlaying(false);
       }
+      return;
+    }
+
+    const pb = playbackRef.current;
+    if (pb && pb.isPlaying && video.paused) {
+      scheduleApplyingRemoteReset();
+      const delayMs = Date.now() - pb.updatedAt;
+      const comp = delayMs > 0 && delayMs < 2000 ? delayMs / 1000 : 0;
+      const target = clampVideoTime(pb.currentTime + comp, video);
+      video.playbackRate = pb.playbackRate;
+      setLocalRate(pb.playbackRate);
+      if (Math.abs((video.currentTime || 0) - target) > 0.5) {
+        video.currentTime = target;
+        setCurrentTime(target);
+      }
+      video
+        .play()
+        .then(() => {
+          setLocalIsPlaying(true);
+          setAutoplayBlocked(false);
+        })
+        .catch(() => {
+          setLocalIsPlaying(false);
+          setAutoplayBlocked(true);
+        });
     }
   }, [bothReady, localReady, scheduleApplyingRemoteReset]);
 
@@ -371,12 +402,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
     // 3. Ignore older updates
     const isOlderSeq = playback.seq < lastAppliedSeqRef.current;
-    const isSameSeqOlderTime =
-      playback.seq === lastAppliedSeqRef.current &&
-      playback.action !== 'init' &&
-      playback.updatedAt <= lastAppliedUpdatedAtRef.current;
-
-    if (isOlderSeq || isSameSeqOlderTime) {
+    if (isOlderSeq) {
       return;
     }
 
@@ -391,11 +417,14 @@ export const VideoStage: React.FC<VideoStageProps> = ({
       const delayMs = Date.now() - playback.updatedAt;
       const compensationSec = delayMs > 0 && delayMs < 2000 ? delayMs / 1000 : 0;
       const targetTime = clampVideoTime(playback.currentTime + compensationSec, video);
+      const drift = Math.abs((video.currentTime || 0) - targetTime);
 
       video.playbackRate = playback.playbackRate;
       setLocalRate(playback.playbackRate);
-      video.currentTime = targetTime;
-      setCurrentTime(targetTime);
+      if (drift > 0.5) {
+        video.currentTime = targetTime;
+        setCurrentTime(targetTime);
+      }
 
       if (bothReadyRef.current) {
         video
@@ -411,29 +440,53 @@ export const VideoStage: React.FC<VideoStageProps> = ({
       }
     } else if (playback.action === 'pause') {
       const targetTime = clampVideoTime(playback.currentTime, video);
+      const drift = Math.abs((video.currentTime || 0) - targetTime);
       video.pause();
       setLocalIsPlaying(false);
       setAutoplayBlocked(false);
       video.playbackRate = playback.playbackRate;
       setLocalRate(playback.playbackRate);
-      video.currentTime = targetTime;
-      setCurrentTime(targetTime);
+      if (drift > 0.5) {
+        video.currentTime = targetTime;
+        setCurrentTime(targetTime);
+      }
     } else if (playback.action === 'seek') {
-      // Set currentTime and keep current play or pause state
+      // Set currentTime only if noticeably different and align play/pause state
       const targetTime = clampVideoTime(playback.currentTime, video);
+      const drift = Math.abs((video.currentTime || 0) - targetTime);
       video.playbackRate = playback.playbackRate;
       setLocalRate(playback.playbackRate);
-      video.currentTime = targetTime;
-      setCurrentTime(targetTime);
+      if (drift > 0.3) {
+        video.currentTime = targetTime;
+        setCurrentTime(targetTime);
+      }
+      if (playback.isPlaying && bothReadyRef.current && video.paused) {
+        video
+          .play()
+          .then(() => {
+            setLocalIsPlaying(true);
+            setAutoplayBlocked(false);
+          })
+          .catch(() => {
+            setLocalIsPlaying(false);
+            setAutoplayBlocked(true);
+          });
+      } else if (!playback.isPlaying && !video.paused) {
+        video.pause();
+        setLocalIsPlaying(false);
+      }
     } else if (playback.action === 'rate') {
       video.playbackRate = playback.playbackRate;
       setLocalRate(playback.playbackRate);
     } else if (playback.action === 'init') {
       const targetTime = clampVideoTime(playback.currentTime, video);
+      const drift = Math.abs((video.currentTime || 0) - targetTime);
       video.playbackRate = playback.playbackRate;
       setLocalRate(playback.playbackRate);
-      video.currentTime = targetTime;
-      setCurrentTime(targetTime);
+      if (drift > 0.5) {
+        video.currentTime = targetTime;
+        setCurrentTime(targetTime);
+      }
       if (playback.isPlaying && bothReadyRef.current) {
         video
           .play()
@@ -1121,6 +1174,8 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 messages={messages}
                 selfId={participantId}
                 onSendMessage={onSendMessage}
+                chatError={chatError}
+                onClearChatError={onClearChatError}
                 onClose={onToggleFullscreenChat}
               />
             </div>

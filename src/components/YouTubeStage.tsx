@@ -45,10 +45,12 @@ interface YouTubeStageProps {
   ytPlayback: YouTubePlaybackState | null;
   messages: ChatMessage[];
   unreadCount: number;
+  chatError?: string | null;
   isFullscreenChatOpen: boolean;
   onFullscreenChange: (isFs: boolean) => void;
   onToggleFullscreenChat: () => void;
-  onSendMessage: (text: string) => void;
+  onSendMessage: (text: string) => Promise<boolean> | void;
+  onClearChatError?: () => void;
   onSetAdPlaying: (adPlaying: boolean) => Promise<void>;
   onEmitYouTubeAction: (
     action: YouTubeAction,
@@ -170,10 +172,12 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
   ytPlayback,
   messages,
   unreadCount,
+  chatError,
   isFullscreenChatOpen,
   onFullscreenChange,
   onToggleFullscreenChat,
   onSendMessage,
+  onClearChatError,
   onSetAdPlaying,
   onEmitYouTubeAction,
   onDismissToast,
@@ -686,13 +690,7 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
 
     // 3. Ignore older updates
     const isOlderSeq = ytPlayback.seq < lastAppliedSeqRef.current;
-    const isSameSeqOlderTime =
-      ytPlayback.seq === lastAppliedSeqRef.current &&
-      ytPlayback.action !== 'init' &&
-      ytPlayback.action !== 'load' &&
-      ytPlayback.updatedAt <= lastAppliedUpdatedAtRef.current;
-
-    if (isOlderSeq || isSameSeqOlderTime) {
+    if (isOlderSeq) {
       return;
     }
 
@@ -761,6 +759,15 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
     scheduleApplyingRemoteReset();
 
     try {
+      const getSafePlayerTime = () => {
+        try {
+          const t = player.getCurrentTime();
+          return Number.isFinite(t) ? t : 0;
+        } catch {
+          return 0;
+        }
+      };
+
       if (ytPlayback.action === 'play') {
         setShowAdFinishedBanner(false);
         const delayMs = Date.now() - ytPlayback.updatedAt;
@@ -769,9 +776,11 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
 
         player.setPlaybackRate(ytPlayback.playbackRate);
         setLocalRate(ytPlayback.playbackRate);
-        player.seekTo(target, true);
-        setCurrentTime(target);
-        lastMainTimeRef.current = target;
+        if (Math.abs(getSafePlayerTime() - target) > 0.8) {
+          player.seekTo(target, true);
+          setCurrentTime(target);
+          lastMainTimeRef.current = target;
+        }
 
         if (!partnerAdPlayingRef.current) {
           player.playVideo();
@@ -783,24 +792,30 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
         setAutoplayBlocked(false);
         player.setPlaybackRate(ytPlayback.playbackRate);
         setLocalRate(ytPlayback.playbackRate);
-        player.seekTo(ytPlayback.currentTime, true);
-        setCurrentTime(ytPlayback.currentTime);
-        lastMainTimeRef.current = ytPlayback.currentTime;
+        if (Math.abs(getSafePlayerTime() - ytPlayback.currentTime) > 0.8) {
+          player.seekTo(ytPlayback.currentTime, true);
+          setCurrentTime(ytPlayback.currentTime);
+          lastMainTimeRef.current = ytPlayback.currentTime;
+        }
       } else if (ytPlayback.action === 'seek') {
-        // Set time and preserve current play or pause state
+        // Seek only if drifted beyond threshold and preserve current play or pause state
         player.setPlaybackRate(ytPlayback.playbackRate);
         setLocalRate(ytPlayback.playbackRate);
-        player.seekTo(ytPlayback.currentTime, true);
-        setCurrentTime(ytPlayback.currentTime);
-        lastMainTimeRef.current = ytPlayback.currentTime;
+        if (Math.abs(getSafePlayerTime() - ytPlayback.currentTime) > 0.4) {
+          player.seekTo(ytPlayback.currentTime, true);
+          setCurrentTime(ytPlayback.currentTime);
+          lastMainTimeRef.current = ytPlayback.currentTime;
+        }
       } else if (ytPlayback.action === 'rate') {
         player.setPlaybackRate(ytPlayback.playbackRate);
         setLocalRate(ytPlayback.playbackRate);
       } else if (ytPlayback.action === 'init') {
         player.setPlaybackRate(ytPlayback.playbackRate);
         setLocalRate(ytPlayback.playbackRate);
-        player.seekTo(ytPlayback.currentTime, true);
-        setCurrentTime(ytPlayback.currentTime);
+        if (Math.abs(getSafePlayerTime() - ytPlayback.currentTime) > 0.8) {
+          player.seekTo(ytPlayback.currentTime, true);
+          setCurrentTime(ytPlayback.currentTime);
+        }
         if (ytPlayback.isPlaying && !partnerAdPlayingRef.current) {
           player.playVideo();
           scheduleAutoplayVerification();
@@ -1565,6 +1580,8 @@ export const YouTubeStage: React.FC<YouTubeStageProps> = ({
                 messages={messages}
                 selfId={participantId}
                 onSendMessage={onSendMessage}
+                chatError={chatError}
+                onClearChatError={onClearChatError}
                 onClose={onToggleFullscreenChat}
               />
             </div>
