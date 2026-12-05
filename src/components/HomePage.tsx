@@ -69,9 +69,6 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
         <span className="font-display text-xs sm:text-sm font-bold uppercase tracking-[0.14em] text-[#0D0D0D]">
           ZARKO STUDIO
         </span>
-        <span className="font-hindi text-xs sm:text-sm font-normal text-[#0D0D0D]/75">
-          ज़ारको स्टूडियो
-        </span>
       </header>
 
       {/* Main Centered Hero */}
@@ -148,7 +145,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onCreateRoom, onJoinRoom }) 
               type="text"
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
-              placeholder="e.g., Aarav"
+              placeholder="e.g., Prince"
               maxLength={32}
               autoFocus
               className="w-full px-4 py-3.5 rounded-2xl bg-[#0D0D0D]/60 border border-[#CBCFCD]/20 text-sm text-[#CBCFCD] placeholder:text-[#CBCFCD]/40 focus:outline-none focus:border-[#CBCFCD]/70 transition-colors"
